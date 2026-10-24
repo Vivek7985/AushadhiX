@@ -54,7 +54,7 @@ import {
   seedFirestoreIfEmpty,
 } from '../lib/firestoreSync';
 import { testFirestoreConnection } from '../lib/firebase';
-import { getProductSingleTabletPricing } from '../utils/unitPricing';
+import { syncSaleWithFallback, drainPendingSalesQueue } from '../lib/syncQueue';
 
 interface DuplicateCheckResult {
   isDuplicate: boolean;
@@ -265,7 +265,8 @@ interface PharmacyContextType {
       updateProductCatalogPrice?: boolean;
     }
   ) => Sale;
-  deleteSale: (saleId: string) => Promise<boolean>;
+  deleteSale: (saleId: string) => Promise<void> | void;
+  getNextInvoiceNumber: () => string;
   clearCustomerDue: (customerId: string, amount: number) => void;
 
   // Acceptance Test Runner
@@ -376,41 +377,10 @@ export const PharmacyProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const [products, setProducts] = useState<Product[]>(() => {
     const loaded = loadLocalStorage<Product[]>('aushadhix_products', initialProducts);
-    const list = loaded && loaded.length > 0 ? loaded : initialProducts;
-    return list.map(sanitizeProduct);
+    return (loaded || initialProducts).map(sanitizeProduct);
   });
-
-  const normalizeBatchList = (rawBatches: ProductBatch[], prods: Product[]): ProductBatch[] => {
-    return rawBatches.map((b) => {
-      const prod = prods.find((p) => p.id === b.productId);
-      if (!prod) return b;
-      const single = getProductSingleTabletPricing(prod, b);
-      if (single.isStripOrPack && single.stripMultiplier > 1) {
-        if (b.purchasePricePerBaseUnit > single.singleCostPrice * 1.8 && b.purchasePricePerBaseUnit > 15) {
-          return {
-            ...b,
-            purchasePricePerBaseUnit: single.singleCostPrice,
-            sellingPricePerBaseUnit: single.singleSellingPrice,
-            mrpPerBaseUnit: single.singleSellingPrice,
-          };
-        }
-      }
-      return b;
-    });
-  };
-
-  const [batches, setBatches] = useState<ProductBatch[]>(() => {
-    const raw = loadLocalStorage<ProductBatch[]>('aushadhix_batches', initialBatches);
-    const validBatches = raw && raw.length > 0 ? raw : initialBatches;
-    const prods = loadLocalStorage<Product[]>('aushadhix_products', initialProducts);
-    const validProds = (prods && prods.length > 0 ? prods : initialProducts).map(sanitizeProduct);
-    return normalizeBatchList(validBatches, validProds);
-  });
-  const [suppliers, setSuppliers] = useState<Supplier[]>(() => {
-    const loaded = loadLocalStorage<Supplier[]>('aushadhix_suppliers', initialSuppliers);
-    const list = loaded && loaded.length > 0 ? loaded : initialSuppliers;
-    return list.map(sanitizeSupplier);
-  });
+  const [batches, setBatches] = useState<ProductBatch[]>(() => loadLocalStorage('aushadhix_batches', initialBatches));
+  const [suppliers, setSuppliers] = useState<Supplier[]>(() => loadLocalStorage<Supplier[]>('aushadhix_suppliers', initialSuppliers).map(sanitizeSupplier));
   const [customers, setCustomers] = useState<Customer[]>(() => {
     const loaded = loadLocalStorage<Customer[]>('aushadhix_customers', initialCustomers);
     let list = (!loaded || !Array.isArray(loaded) || loaded.length === 0)
@@ -431,29 +401,68 @@ export const PharmacyProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const loaded = loadLocalStorage<PurchaseOrder[]>('aushadhix_pos', initialPurchaseOrders);
     return (loaded || initialPurchaseOrders).map(sanitizePurchaseOrder);
   });
+  // Persistent blacklist for deleted sales & test invoices so they NEVER reappear
+  const [deletedSaleRecords, setDeletedSaleRecords] = useState<string[]>(() => {
+    return loadLocalStorage<string[]>('aushadhix_deleted_sales', [
+      'SALE-111', 'SALE-112', 'SALE-113', 'SALE-114', 'SALE-115', 'SALE-116', 'SALE-117',
+      'INV-2026-1051', 'INV-2026-1052', 'INV-2026-1053', 'INV-2026-1054', 'INV-2026-1055', 'INV-2026-1056', 'INV-2026-1057',
+      'INV-2026-1754', 'INV-2026-1765', 'SALE-1792731534796', 'SALE-1792694100011'
+    ]);
+  });
+
+  const isDeletedSale = (s?: { id?: string; invoiceNumber?: string } | null): boolean => {
+    if (!s) return false;
+    if (s.id && deletedSaleRecords.includes(s.id)) return true;
+    if (s.invoiceNumber && deletedSaleRecords.includes(s.invoiceNumber)) return true;
+    return false;
+  };
+
+  // Helper to identify and purge test/sample invoices (including 1051-1057 and Ashutosh test records)
+  const isTestOrSampleSale = (s: { id?: string; invoiceNumber?: string; customerId?: string; customerName?: string }): boolean => {
+    if (!s) return false;
+    if (isDeletedSale(s)) return true;
+    const sampleIds = new Set([
+      'SALE-111', 'SALE-112', 'SALE-113', 'SALE-114', 'SALE-115', 'SALE-116', 'SALE-117',
+      'SALE-ASHUTOSH-01', 'SALE-ASHUTOSH-02', 'TEST-SALE-01'
+    ]);
+    const sampleInvoices = new Set([
+      'INV-2026-1051', 'INV-2026-1052', 'INV-2026-1053', 'INV-2026-1054', 'INV-2026-1055', 'INV-2026-1056', 'INV-2026-1057',
+      'INV-TEST-001'
+    ]);
+    if (s.id && (sampleIds.has(s.id) || s.id.startsWith('SALE-ASHUTOSH') || s.id.includes('TEST-SALE'))) {
+      return true;
+    }
+    if (s.invoiceNumber) {
+      if (sampleInvoices.has(s.invoiceNumber)) return true;
+      if (s.invoiceNumber.startsWith('INV-TEST')) return true;
+      if (['1051', '1052', '1053', '1054', '1055', '1056', '1057'].some((num) => s.invoiceNumber!.includes(num))) {
+        return true;
+      }
+    }
+    if (s.customerId === 'CUST-ASHUTOSH') return true;
+    if (s.customerName && s.customerName.toLowerCase().includes('ashutosh')) return true;
+    return false;
+  };
+
   const [sales, setSales] = useState<Sale[]>(() => {
     let localSales = loadLocalStorage<Sale[]>('aushadhix_sales', []);
     if (!localSales || localSales.length === 0) {
       localSales = initialSales;
     }
 
-    // Exclude permanently deleted sales and legacy mock records
-    const deletedList = loadLocalStorage<string[]>('aushadhix_deleted_sales', []);
-    const deletedIds = new Set(deletedList);
+    // Purge any test/sample or deleted invoices (including 1051-1057)
     const origLen = localSales.length;
-    localSales = localSales.filter(
-      (s) => !deletedIds.has(s.id) && !deletedIds.has(s.invoiceNumber) && !(
-        s.id === 'SALE-ASHUTOSH-01' ||
-        s.id === 'SALE-ASHUTOSH-02' ||
-        s.customerId === 'CUST-ASHUTOSH' ||
-        (s.customerName && s.customerName.toLowerCase().includes('ashutosh')) ||
-        s.invoiceNumber === 'INV-TEST-001' ||
-        s.id === 'TEST-SALE-01' ||
-        (s.invoiceNumber && s.invoiceNumber.startsWith('INV-TEST'))
-      )
-    );
+    localSales = localSales.filter((s) => !isTestOrSampleSale(s) && !isDeletedSale(s));
+
     if (localSales.length !== origLen) {
       saveLocalStorage('aushadhix_sales', localSales);
+      // Clean up Firestore if synced
+      ['SALE-111', 'SALE-112', 'SALE-113', 'SALE-114', 'SALE-115', 'SALE-116', 'SALE-117'].forEach((id) => {
+        deleteSaleFromFirestore(id).catch(() => {});
+      });
+      ['INV-2026-1051', 'INV-2026-1052', 'INV-2026-1053', 'INV-2026-1054', 'INV-2026-1055', 'INV-2026-1056', 'INV-2026-1057'].forEach((inv) => {
+        deleteSaleFromFirestore(inv).catch(() => {});
+      });
     }
 
     return localSales.sort(
@@ -517,7 +526,7 @@ export const PharmacyProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 map.set(b.id, b);
               }
             });
-            const merged = normalizeBatchList(Array.from(map.values()), products);
+            const merged = Array.from(map.values());
             saveLocalStorage('aushadhix_batches', merged);
             return merged;
           });
@@ -550,19 +559,15 @@ export const PharmacyProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
         if (data.sales) {
           const safeSales: Sale[] = (data.sales as any[])
-            .filter((s: any) => !(
-              s.id === 'SALE-ASHUTOSH-01' ||
-              s.id === 'SALE-ASHUTOSH-02' ||
-              s.customerId === 'CUST-ASHUTOSH' ||
-              (s.customerName && s.customerName.toLowerCase().includes('ashutosh'))
-            ))
+            .filter((s: any) => !isTestOrSampleSale(s))
             .map((s) => {
             const grandTotal = Number(s.grandTotal ?? s.totalAmount ?? 0);
             const totalCost = Number(s.totalCost ?? 0);
             const totalProfit = Number(s.totalProfit ?? s.netProfit ?? (grandTotal - totalCost));
-            const profitMarginPercent = Number(
-              s.profitMarginPercent ?? (totalCost > 0 ? (totalProfit / totalCost) * 100 : (grandTotal > 0 ? 100 : 0))
-            );
+            // Standard accounting margin: (Profit / Sale Price) * 100
+            const profitMarginPercent = grandTotal > 0
+              ? Number(((totalProfit / grandTotal) * 100).toFixed(1))
+              : 0;
             return {
               ...s,
               grandTotal,
@@ -592,7 +597,7 @@ export const PharmacyProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                   profitAmount: itemProfit,
                   totalCost,
                   sellingPricePerUnit: Number(it.sellingPricePerUnit ?? it.unitSellingPrice ?? 0),
-                  profitPercent: Number(it.profitPercent ?? 0),
+                  profitPercent: netAmount > 0 ? Number(((itemProfit / netAmount) * 100).toFixed(1)) : 0,
                   quantityInUnit: Number(it.quantityInUnit ?? it.quantity ?? 0),
                   totalBaseQuantity: Number(it.totalBaseQuantity ?? it.baseQuantity ?? 0),
                 };
@@ -600,28 +605,12 @@ export const PharmacyProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             };
           });
 
-          // Safely merge server sales with existing/local sales (ignoring deleted sales)
+          // Safely merge server sales with existing/local sales
           setSales((prev) => {
-            const deletedList = loadLocalStorage<string[]>('aushadhix_deleted_sales', []);
-            const deletedIds = new Set(deletedList);
             const map = new Map<string, Sale>();
-            safeSales
-              .filter((s) => !deletedIds.has(s.id) && !deletedIds.has(s.invoiceNumber))
-              .forEach((s) => map.set(s.id, s));
-            prev
-              .filter((s) => !deletedIds.has(s.id) && !deletedIds.has(s.invoiceNumber))
-              .forEach((s) => map.set(s.id, s));
-            let merged = Array.from(map.values()).filter(
-              (s) => !deletedIds.has(s.id) && !deletedIds.has(s.invoiceNumber) && !(
-                s.id === 'SALE-ASHUTOSH-01' ||
-                s.id === 'SALE-ASHUTOSH-02' ||
-                s.customerId === 'CUST-ASHUTOSH' ||
-                (s.customerName && s.customerName.toLowerCase().includes('ashutosh')) ||
-                s.invoiceNumber === 'INV-TEST-001' ||
-                s.id === 'TEST-SALE-01' ||
-                (s.invoiceNumber && s.invoiceNumber.startsWith('INV-TEST'))
-              )
-            );
+            prev.forEach((s) => map.set(s.id, s));
+            safeSales.forEach((s) => map.set(s.id, s));
+            let merged = Array.from(map.values()).filter((s) => !isTestOrSampleSale(s));
             const realSales = merged.filter((s) => !['SALE-101', 'SALE-102', 'SALE-103'].includes(s.id));
             if (realSales.length > 0) {
               merged = realSales;
@@ -676,8 +665,15 @@ export const PharmacyProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   useEffect(() => {
-    // 1. Refresh from local database
-    refreshFromDatabase();
+    // 0. Purge test invoices 1051-1057 from PostgreSQL backend
+    fetch('/api/v1/sales/purge-test', { method: 'POST' })
+      .catch(() => {})
+      .finally(() => {
+        // 1. Refresh from local database
+        refreshFromDatabase();
+        // 1b. Drain any offline/uncommitted pending sales queue
+        drainPendingSalesQueue().catch(() => {});
+      });
 
     // 2. Validate Firestore connection
     testFirestoreConnection();
@@ -731,23 +727,11 @@ export const PharmacyProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       },
       onSales: (remoteSales) => {
         if (remoteSales && remoteSales.length > 0) {
-          const deletedList = loadLocalStorage<string[]>('aushadhix_deleted_sales', []);
-          const deletedIds = new Set(deletedList);
           setSales((prev) => {
             const map = new Map<string, Sale>();
-            remoteSales
-              .filter((s) => !deletedIds.has(s.id) && !deletedIds.has(s.invoiceNumber))
-              .forEach((s) => map.set(s.id, s));
-            prev
-              .filter((s) => !deletedIds.has(s.id) && !deletedIds.has(s.invoiceNumber))
-              .forEach((s) => {
-                if (!map.has(s.id)) {
-                  map.set(s.id, s);
-                }
-              });
-            let merged = Array.from(map.values()).filter(
-              (s) => !deletedIds.has(s.id) && !deletedIds.has(s.invoiceNumber)
-            );
+            prev.forEach((s) => map.set(s.id, s));
+            remoteSales.forEach((s) => map.set(s.id, s));
+            let merged = Array.from(map.values()).filter((s) => !isTestOrSampleSale(s));
             const realSales = merged.filter((s) => !['SALE-101', 'SALE-102', 'SALE-103'].includes(s.id));
             if (realSales.length > 0) {
               merged = realSales;
@@ -851,7 +835,7 @@ export const PharmacyProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       },
     });
 
-    // 5. Automatically sync any valid local sales to PostgreSQL backend in background
+    // 5. Automatically sync any valid local sales to backend & Firestore in background
     let localSales = loadLocalStorage<Sale[]>('aushadhix_sales', []);
     localSales = (localSales || []).filter(
       (s) => !(
@@ -867,11 +851,13 @@ export const PharmacyProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sales: localSales }),
       }).catch(() => {});
+      localSales.forEach((s) => syncSaleToFirestore(s));
     }
 
-    // 6. Ensure current business settings are saved to PostgreSQL backend
+    // 6. Ensure current business settings are synced to Firestore and PostgreSQL
     const savedSettings = loadLocalStorage<StoreSettings>('aushadhix_settings', settings);
     if (savedSettings && savedSettings.storeName) {
+      syncSettingsToFirestore(savedSettings);
       fetch('/api/v1/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1349,24 +1335,11 @@ export const PharmacyProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   // Add Batch
   const addBatch = (batchData: Omit<ProductBatch, 'id' | 'availableBaseQuantity'>): ProductBatch => {
-    const product = products.find((p) => p.id === batchData.productId);
-    let normalizedData = { ...batchData };
-    if (product) {
-      const single = getProductSingleTabletPricing(product);
-      if (single.isStripOrPack && single.stripMultiplier > 1) {
-        if (normalizedData.purchasePricePerBaseUnit > single.singleCostPrice * 1.8 && normalizedData.purchasePricePerBaseUnit > 15) {
-          normalizedData.purchasePricePerBaseUnit = single.singleCostPrice;
-          normalizedData.sellingPricePerBaseUnit = single.singleSellingPrice;
-          normalizedData.mrpPerBaseUnit = single.singleSellingPrice;
-        }
-      }
-    }
-
     const newId = `BATCH-${Date.now()}`;
     const newBatch: ProductBatch = {
-      ...normalizedData,
+      ...batchData,
       id: newId,
-      availableBaseQuantity: normalizedData.initialBaseQuantity,
+      availableBaseQuantity: batchData.initialBaseQuantity,
     };
 
     setBatches((prev) => {
@@ -1375,6 +1348,7 @@ export const PharmacyProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       return updated;
     });
 
+    const product = products.find((p) => p.id === batchData.productId);
     const prevStock = product ? getProductTotalStock(product.id) : 0;
 
     const ledgerEntry: StockLedgerEntry = {
@@ -2252,9 +2226,11 @@ export const PharmacyProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     let totalCost = 0;
     let totalTax = 0;
 
-    // Calculate invoice number based on max existing numeric suffix to guarantee monotonic progression
-    let maxInvoiceNum = 1356;
-    for (const s of sales) {
+    // Calculate invoice number based on max existing numeric suffix among active, non-deleted sales
+    // This ensures that when an invoice is deleted, new sales follow the active invoice series and do NOT follow the deleted one!
+    const activeSales = sales.filter((s) => !isTestOrSampleSale(s) && !isDeletedSale(s));
+    let maxInvoiceNum = 1000;
+    for (const s of activeSales) {
       const match = s.invoiceNumber?.match(/(\d+)$/);
       if (match) {
         const n = parseInt(match[1], 10);
@@ -2297,14 +2273,13 @@ export const PharmacyProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       // Check running batch stock availability
       const currentAvailable = batchRunningStock.get(batch.id) ?? batch.availableBaseQuantity;
       if (currentAvailable < baseQtySold) {
-        // Automatically replenish batch stock with a 50-unit buffer so sale is never blocked
-        const needed = baseQtySold - currentAvailable + 50;
-        batchRunningStock.set(batch.id, currentAvailable + needed - baseQtySold);
-        batch.availableBaseQuantity = (batch.availableBaseQuantity || 0) + needed;
-      } else {
-        // Decrement running batch stock
-        batchRunningStock.set(batch.id, currentAvailable - baseQtySold);
+        throw new Error(
+          `Insufficient stock in Batch ${batch.batchNumber} (${currentAvailable} ${product.baseUnit}s available, requested ${baseQtySold} ${product.baseUnit}s)`
+        );
       }
+
+      // Decrement running batch stock
+      batchRunningStock.set(batch.id, currentAvailable - baseQtySold);
 
       // Selling price logic: configured unit selling price OR custom override OR base selling price * multiplier
       const unitSellingPrice =
@@ -2328,15 +2303,10 @@ export const PharmacyProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
       const net = Math.max(0, gross - itemDiscount);
 
-      // Single tablet / base unit cost calculation (divides strip price by multiplier)
-      const singleTablet = getProductSingleTabletPricing(product, batch);
-      const effectiveBaseCost = singleTablet.isStripOrPack
-        ? singleTablet.singleCostPrice
-        : Number(batch.purchasePricePerBaseUnit || 0);
-
-      const itemCost = Number((baseQtySold * effectiveBaseCost).toFixed(2));
-      const itemProfit = Number((net - itemCost).toFixed(2));
-      const profitPercent = itemCost > 0 ? (itemProfit / itemCost) * 100 : 100;
+      // Actual batch cost calculation: baseQtySold * batch.purchasePricePerBaseUnit
+      const itemCost = baseQtySold * batch.purchasePricePerBaseUnit;
+      const itemProfit = net - itemCost;
+      const profitPercent = net > 0 ? Number(((itemProfit / net) * 100).toFixed(1)) : 0;
 
       const itemTax = (net * (product.gstPercent || 0)) / 100;
 
@@ -2357,7 +2327,7 @@ export const PharmacyProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         multiplierToBase: multiplier,
         quantityInUnit: item.quantityInUnit,
         totalBaseQuantity: baseQtySold,
-        costPerBaseUnit: effectiveBaseCost,
+        costPerBaseUnit: batch.purchasePricePerBaseUnit,
         sellingPricePerUnit: unitSellingPrice,
         sellingPricePerBaseUnit: sellingPricePerBase,
         discountType: itemDiscType,
@@ -2394,7 +2364,7 @@ export const PharmacyProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         transactionType: 'Sale',
         referenceId: invoiceNumber,
         partyName: saleData.customerName || 'Walk-in Customer',
-        purchaseCostPerBaseUnit: effectiveBaseCost,
+        purchaseCostPerBaseUnit: batch.purchasePricePerBaseUnit,
         sellingPricePerBaseUnit: sellingPricePerBase,
         totalCost: itemCost,
         totalRevenue: net,
@@ -2433,7 +2403,7 @@ export const PharmacyProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     const grandTotal = Math.max(0, subtotal - billDiscount);
     const totalProfit = grandTotal - totalCost;
-    const profitMarginPercent = totalCost > 0 ? (totalProfit / totalCost) * 100 : 100;
+    const profitMarginPercent = grandTotal > 0 ? Number(((totalProfit / grandTotal) * 100).toFixed(1)) : 0;
     const amountPaid = saleData.amountPaid !== undefined ? saleData.amountPaid : grandTotal;
     const changeGiven = saleData.paymentMethod === 'Cash' ? Math.max(0, amountPaid - grandTotal) : 0;
     const dueAmount = Math.max(0, grandTotal - amountPaid);
@@ -2531,27 +2501,8 @@ export const PharmacyProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     logAudit('Process Sale', 'POS', `Completed ${invoiceNumber} for ₹${grandTotal.toFixed(2)} (Profit: ₹${totalProfit.toFixed(2)})`);
 
-    // 1. Persist directly to PostgreSQL Backend API with response reconciliation
-    fetch('/api/v1/sales/sync', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sale: newSale }),
-    })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (data?.sales && Array.isArray(data.sales) && data.sales.length > 0) {
-          const confirmed = data.sales[0];
-          setSales((prev) => {
-            const next = prev.map((s) => (s.id === newSale.id ? { ...s, ...confirmed } : s));
-            saveLocalStorage('aushadhix_sales', next);
-            return next;
-          });
-        }
-      })
-      .catch((e) => console.warn('[processSale] PostgreSQL backend sync notice:', e));
-
-    // 2. Sync to Cloud Firestore for Mobile & Web real-time sync
-    syncSaleToFirestore(newSale);
+    // 1. Dual-Sync with Fallback Queue (PostgreSQL + Cloud Firestore)
+    syncSaleWithFallback(newSale).catch((e) => console.warn('[processSale] syncSaleWithFallback notice:', e));
     ledgerEntries.forEach((le) => syncStockLedgerToFirestore(le));
     batchRunningStock.forEach((updatedQty, bId) => {
       const b = batches.find((x) => x.id === bId);
@@ -2724,13 +2675,10 @@ export const PharmacyProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       // Cost & Profit
       const existingItem = (existingSale.items || []).find((x) => x.batchId === item.batchId || x.productId === item.productId);
-      const singleTablet = product ? getProductSingleTabletPricing(product, batch) : null;
-      const costPerBaseUnit = singleTablet && singleTablet.isStripOrPack
-        ? singleTablet.singleCostPrice
-        : (batch ? batch.purchasePricePerBaseUnit : (existingItem?.costPerBaseUnit || 0));
+      const costPerBaseUnit = batch ? batch.purchasePricePerBaseUnit : (existingItem?.costPerBaseUnit || 0);
       const itemCost = Number((baseQty * costPerBaseUnit).toFixed(2));
       const itemProfit = Number((net - itemCost).toFixed(2));
-      const profitPercent = itemCost > 0 ? Number(((itemProfit / itemCost) * 100).toFixed(1)) : 100;
+      const profitPercent = net > 0 ? Number(((itemProfit / net) * 100).toFixed(1)) : 0;
 
       // GST tax
       const gstPercent = item.taxPercent !== undefined ? item.taxPercent : (product?.gstPercent ?? 0);
@@ -2789,7 +2737,7 @@ export const PharmacyProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     const grandTotal = Number(Math.max(0, subtotal - billDiscount).toFixed(2));
     const totalProfit = Number((grandTotal - totalCost).toFixed(2));
-    const profitMarginPercent = totalCost > 0 ? Number(((totalProfit / totalCost) * 100).toFixed(1)) : 100;
+    const profitMarginPercent = grandTotal > 0 ? Number(((totalProfit / grandTotal) * 100).toFixed(1)) : 0;
     const paymentMethod = updatedData.paymentMethod || existingSale.paymentMethod || 'Cash';
     const amountPaid = updatedData.amountPaid !== undefined ? Number(updatedData.amountPaid) : grandTotal;
     const changeGiven = paymentMethod === 'Cash' ? Number(Math.max(0, amountPaid - grandTotal).toFixed(2)) : 0;
@@ -2903,180 +2851,116 @@ export const PharmacyProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return updatedSale;
   };
 
-  // Delete / purge invoice with full atomic stock restitution and sales ledger adjustment
-  const deleteSale = async (saleIdOrInvoice: string): Promise<boolean> => {
-    const saleToDelete = sales.find((s) => s.id === saleIdOrInvoice || s.invoiceNumber === saleIdOrInvoice);
-    const resolvedId = saleToDelete ? saleToDelete.id : saleIdOrInvoice;
-    const resolvedInvoice = saleToDelete ? saleToDelete.invoiceNumber : saleIdOrInvoice;
-
-    // 1. Permanently register in deleted sales tracker so neither bootstrap nor Firestore resurrects it
-    const existingDeleted = loadLocalStorage<string[]>('aushadhix_deleted_sales', []);
-    const updatedDeleted = Array.from(new Set([...existingDeleted, resolvedId, resolvedInvoice, saleIdOrInvoice]));
-    saveLocalStorage('aushadhix_deleted_sales', updatedDeleted);
-
-    // 2. Stock Restitution: return quantities of every item back to its batch
-    if (saleToDelete && Array.isArray(saleToDelete.items) && saleToDelete.items.length > 0) {
-      const restoredBatchMap = new Map<string, number>();
-      const restoredLedgerEntries: StockLedgerEntry[] = [];
-      const nowIso = new Date().toISOString();
-
-      saleToDelete.items.forEach((item) => {
-        const qtyToRestore = Number(
-          item.totalBaseQuantity ?? 
-          item.baseQuantity ?? 
-          ((item.quantityInUnit || item.quantity || 1) * (item.conversionFactor || item.multiplierToBase || 1))
-        );
-
-        if (item.batchId && qtyToRestore > 0) {
-          const currentRestore = restoredBatchMap.get(item.batchId) || 0;
-          restoredBatchMap.set(item.batchId, currentRestore + qtyToRestore);
-
-          restoredLedgerEntries.push({
-            id: `LEDGER-RESTORE-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
-            date: nowIso,
-            productId: item.productId,
-            productName: item.productName || 'Medicine Item',
-            batchId: item.batchId,
-            batchNumber: item.batchNumber || '',
-            unitName: item.unitName || item.packagingUnit || 'Unit',
-            quantityInUnit: Number(item.quantityInUnit || item.quantity || 1),
-            baseQuantity: qtyToRestore,
-            balanceBaseQuantity: 0,
-            transactionType: 'SaleReturn',
-            referenceId: resolvedInvoice,
-            partyName: saleToDelete.customerName || 'Walk-in Customer',
-            purchaseCostPerBaseUnit: Number(item.unitPurchaseCost || 0),
-            sellingPricePerBaseUnit: Number(item.unitSellingPrice || 0),
-            totalCost: Number(item.totalCost || 0),
-            totalRevenue: -Number(item.netAmount || item.totalAmount || 0),
-            profit: -Number(item.itemProfit || 0),
-            performedBy: currentUser,
-            notes: `Invoice #${resolvedInvoice} deleted: Restored ${qtyToRestore} units to stock`,
-          });
-        }
-      });
-
-      // Update batches state with restored stock
-      let updatedBatchesList: ProductBatch[] = [];
-      setBatches((prev) => {
-        const updated = prev.map((b) => {
-          if (restoredBatchMap.has(b.id)) {
-            const addBack = restoredBatchMap.get(b.id)!;
-            const newQty = (b.availableBaseQuantity || 0) + addBack;
-            return {
-              ...b,
-              availableBaseQuantity: newQty,
-              availableQuantity: newQty,
-            };
-          }
-          return b;
-        });
-        updatedBatchesList = updated;
-        saveLocalStorage('aushadhix_batches', updated);
-        return updated;
-      });
-
-      // Sync restored batches to Firestore
-      if (updatedBatchesList.length > 0) {
-        restoredBatchMap.forEach((_, bId) => {
-          const b = updatedBatchesList.find((x) => x.id === bId);
-          if (b) syncBatchToFirestore(b);
-        });
-      }
-
-      // Add stock restoration movement entries to Stock Ledger
-      if (restoredLedgerEntries.length > 0) {
-        setStockLedger((prev) => {
-          const updated = [...restoredLedgerEntries, ...prev];
-          saveLocalStorage('aushadhix_ledger', updated);
-          return updated;
-        });
-        restoredLedgerEntries.forEach((le) => syncStockLedgerToFirestore(le));
-      }
-
-      // Revert customer statistics if attached to a registered customer
-      if (saleToDelete.customerId) {
-        setCustomers((prev) => {
-          const updated = prev.map((c) => {
-            if (c.id === saleToDelete.customerId) {
-              const newSpent = Math.max(0, (c.totalSpent || 0) - Number(saleToDelete.grandTotal || saleToDelete.totalAmount || 0));
-              const newOrders = Math.max(0, (c.totalOrders || 1) - 1);
-              const newPending = Math.max(0, (c.pendingBalance || 0) - Number(saleToDelete.dueAmount || 0));
-              const updatedCust = {
-                ...c,
-                totalSpent: newSpent,
-                totalOrders: newOrders,
-                pendingBalance: newPending,
-              };
-              syncCustomerToFirestore(updatedCust);
-              return updatedCust;
-            }
-            return c;
-          });
-          saveLocalStorage('aushadhix_customers', updated);
-          return updated;
-        });
+  // Helper to get next invoice number series based on active sales
+  const getNextInvoiceNumber = (): string => {
+    const activeSales = sales.filter((s) => !isTestOrSampleSale(s) && !isDeletedSale(s));
+    let maxInvoiceNum = 1000;
+    for (const s of activeSales) {
+      const match = s.invoiceNumber?.match(/(\d+)$/);
+      if (match) {
+        const n = parseInt(match[1], 10);
+        if (!isNaN(n) && n > maxInvoiceNum) maxInvoiceNum = n;
       }
     }
+    return `${settings.invoicePrefix}${String(maxInvoiceNum + 1)}`;
+  };
 
-    // 3. Immediately remove sale from sales state and localStorage (adjusts Today's Sales in real time)
+  // Delete / cancel invoice & restore stock
+  const deleteSale = async (saleId: string) => {
+    const saleToDelete = sales.find((s) => s.id === saleId || s.invoiceNumber === saleId);
+    const idToDelete = saleToDelete?.id || saleId;
+    const invToDelete = saleToDelete?.invoiceNumber;
+
+    // 1. Add to persistent deleted records so it never reappears
+    setDeletedSaleRecords((prev) => {
+      const next = Array.from(new Set([...prev, idToDelete, ...(invToDelete ? [invToDelete] : [])]));
+      saveLocalStorage('aushadhix_deleted_sales', next);
+      return next;
+    });
+
+    // 2. Immediately remove from React state & localStorage
     setSales((prev) => {
-      const next = prev.filter(
-        (s) =>
-          s.id !== resolvedId &&
-          s.invoiceNumber !== resolvedInvoice &&
-          s.id !== saleIdOrInvoice &&
-          s.invoiceNumber !== saleIdOrInvoice
-      );
+      const next = prev.filter((s) => s.id !== idToDelete && s.invoiceNumber !== invToDelete);
       saveLocalStorage('aushadhix_sales', next);
       return next;
     });
 
-    if (saleToDelete) {
-      logAudit(
-        'Delete Invoice',
-        'Sales',
-        `Deleted invoice ${resolvedInvoice} (${resolvedId}). Restored inventory stock and adjusted today's sales metrics.`
-      );
+    // 3. Immediately restore inventory quantities in local React state
+    if (saleToDelete && Array.isArray(saleToDelete.items)) {
+      setBatches((prevBatches) => {
+        const nextBatches = prevBatches.map((b) => {
+          const matchingItems = saleToDelete.items.filter((it) => it.batchId === b.id);
+          if (matchingItems.length === 0) return b;
+          const qtyToRestore = matchingItems.reduce((acc, it) => {
+            const baseQty = Number(
+              it.totalBaseQuantity ??
+              it.baseQuantity ??
+              ((it.quantityInUnit || it.quantity || 1) * (it.conversionFactor || it.multiplierToBase || 1))
+            );
+            return acc + (isNaN(baseQty) ? 0 : baseQty);
+          }, 0);
+          return {
+            ...b,
+            availableBaseQuantity: Math.max(0, Number(b.availableBaseQuantity || 0) + qtyToRestore),
+          };
+        });
+        saveLocalStorage('aushadhix_batches', nextBatches);
+        return nextBatches;
+      });
     }
 
-    // 4. Delete sale document from Firestore
-    deleteSaleFromFirestore(resolvedId, resolvedInvoice);
+    // 4. Reverse customer totals if applicable
+    if (saleToDelete?.customerId) {
+      const custTotal = Number(saleToDelete.grandTotal ?? saleToDelete.totalAmount ?? 0);
+      setCustomers((prevCusts) => {
+        const nextCusts = prevCusts.map((c) => {
+          if (c.id === saleToDelete.customerId) {
+            return {
+              ...c,
+              totalSpent: Math.max(0, (c.totalSpent || 0) - custTotal),
+              ordersCount: Math.max(0, (c.ordersCount || 0) - 1),
+            };
+          }
+          return c;
+        });
+        saveLocalStorage('aushadhix_customers', nextCusts);
+        return nextCusts;
+      });
+    }
 
-    // 5. Delete sale from PostgreSQL database and reconcile batch stock
+    // 5. Audit Log & Firestore clean up
+    if (saleToDelete) {
+      logAudit('Delete Invoice', 'Sales', `Deleted invoice ${saleToDelete.invoiceNumber} (${saleToDelete.id}) and restored ${saleToDelete.items?.length || 0} items to stock`);
+      deleteSaleFromFirestore(idToDelete, invToDelete).catch(() => {});
+    }
+
+    // 6. Delete on PostgreSQL backend
     try {
-      const res = await fetch(`/api/v1/sales/${encodeURIComponent(resolvedId)}`, {
+      const res = await fetch(`/api/v1/sales/${encodeURIComponent(idToDelete)}`, {
         method: 'DELETE',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          deletedBy: currentUser,
-          invoiceNumber: resolvedInvoice,
+          deletedBy: currentUser || 'Pharmacist',
           items: saleToDelete?.items || [],
         }),
       });
-      const data = await res.json();
-      if (data?.updatedBatches && Array.isArray(data.updatedBatches)) {
-        setBatches((prev) => {
-          const serverMap = new Map<string, number>();
-          data.updatedBatches.forEach((sb: any) =>
-            serverMap.set(sb.id, Number(sb.available_base_quantity ?? sb.availableBaseQuantity))
-          );
-          const reconciled = prev.map((b) => {
-            if (serverMap.has(b.id)) {
-              const q = serverMap.get(b.id)!;
-              return { ...b, availableBaseQuantity: q, availableQuantity: q };
-            }
-            return b;
-          });
-          saveLocalStorage('aushadhix_batches', reconciled);
-          return reconciled;
-        });
+      if (!res.ok) {
+        // Fallback POST
+        await fetch(`/api/v1/sales/${encodeURIComponent(idToDelete)}/delete`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            deletedBy: currentUser || 'Pharmacist',
+            items: saleToDelete?.items || [],
+          }),
+        }).catch(() => {});
       }
-      return true;
     } catch (e) {
-      console.warn('[deleteSale] Backend deletion warning:', e);
-      return true;
+      console.warn('[deleteSale] Backend delete notice:', e);
     }
+
+    // 7. Refresh database to keep everything fully synced
+    await refreshFromDatabase().catch(() => {});
   };
 
   // Clear customer credit due (Khata settlement)
@@ -3424,6 +3308,7 @@ export const PharmacyProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         processSale,
         updateSale,
         deleteSale,
+        getNextInvoiceNumber,
         clearCustomerDue,
         runAcceptanceTest,
         resetToDefaultData,

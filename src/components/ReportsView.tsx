@@ -37,20 +37,30 @@ import { ConfirmDeleteInvoiceModal } from './ConfirmDeleteInvoiceModal';
 
 export const ReportsView: React.FC = () => {
   const { sales, batches, ledger, products, deleteSale } = usePharmacy();
-  const [timeRange, setTimeRange] = useState<'today' | 'week' | 'month' | 'all'>('all');
+  const now = new Date();
+  const todayStr = now.toISOString().slice(0, 10);
+  const startOfMonthStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
+
+  const [startDate, setStartDate] = useState<string>(startOfMonthStr);
+  const [endDate, setEndDate] = useState<string>(todayStr);
   const [inspectingSale, setInspectingSale] = useState<any | null>(null);
   const [editingSale, setEditingSale] = useState<Sale | null>(null);
   const [saleToDelete, setSaleToDelete] = useState<Sale | null>(null);
 
-  // Aggregates
-  const totalRevenue = sales.reduce((sum, s) => sum + Number(s.grandTotal ?? s.totalAmount ?? 0), 0);
-  const totalCost = sales.reduce((sum, s) => sum + Number(s.totalCost ?? 0), 0);
-  const totalProfit = sales.reduce((sum, s) => sum + Number(s.totalProfit ?? s.netProfit ?? 0), 0);
-  const overallMargin = totalCost > 0 ? (totalProfit / totalCost) * 100 : 0;
-  const averageTicket = sales.length > 0 ? totalRevenue / sales.length : 0;
+  // Filter sales based on selected start & end date
+  const filteredSales = sales.filter((s) => {
+    const saleDate = s.dateTime.slice(0, 10);
+    return saleDate >= startDate && saleDate <= endDate;
+  });
+
+  // Aggregates for filtered range
+  const totalRevenue = filteredSales.reduce((sum, s) => sum + Number(s.grandTotal ?? s.totalAmount ?? 0), 0);
+  const totalCost = filteredSales.reduce((sum, s) => sum + Number(s.totalCost ?? 0), 0);
+  const totalProfit = filteredSales.reduce((sum, s) => sum + Number(s.totalProfit ?? s.netProfit ?? 0), 0);
+  const overallMargin = totalRevenue > 0 ? (totalProfit / totalRevenue) * 100 : 0;
+  const averageTicket = filteredSales.length > 0 ? totalRevenue / filteredSales.length : 0;
 
   // Valuation
-  const todayStr = new Date().toISOString().slice(0, 10);
   const totalInventoryValuation = batches
     .filter((b) => b.availableBaseQuantity > 0 && b.expiryDate >= todayStr)
     .reduce((sum, b) => sum + b.availableBaseQuantity * b.purchasePricePerBaseUnit, 0);
@@ -60,9 +70,9 @@ export const ReportsView: React.FC = () => {
     .filter((l) => l.transactionType === 'Expiry' || l.transactionType === 'Damage')
     .reduce((sum, l) => sum + Math.abs(l.totalValue), 0);
 
-  // Sales by product
+  // Sales by product in selected range
   const productSalesMap: Record<string, { name: string; revenue: number; profit: number; units: number }> = {};
-  sales.forEach((s) => {
+  filteredSales.forEach((s) => {
     s.items.forEach((it) => {
       if (!productSalesMap[it.productName]) {
         productSalesMap[it.productName] = { name: it.productName, revenue: 0, profit: 0, units: 0 };
@@ -77,11 +87,11 @@ export const ReportsView: React.FC = () => {
     .sort((a, b) => b.revenue - a.revenue)
     .slice(0, 6);
 
-  // Payment Breakdown
+  // Payment Breakdown in selected range
   const paymentMethodData = [
-    { name: 'Cash', value: sales.filter((s) => s.paymentMethod === 'Cash').reduce((sum, s) => sum + Number(s.grandTotal ?? s.totalAmount ?? 0), 0) },
-    { name: 'UPI', value: sales.filter((s) => s.paymentMethod === 'UPI').reduce((sum, s) => sum + Number(s.grandTotal ?? s.totalAmount ?? 0), 0) },
-    { name: 'Card', value: sales.filter((s) => s.paymentMethod === 'Card').reduce((sum, s) => sum + Number(s.grandTotal ?? s.totalAmount ?? 0), 0) },
+    { name: 'Cash', value: filteredSales.filter((s) => s.paymentMethod === 'Cash').reduce((sum, s) => sum + Number(s.grandTotal ?? s.totalAmount ?? 0), 0) },
+    { name: 'UPI', value: filteredSales.filter((s) => s.paymentMethod === 'UPI').reduce((sum, s) => sum + Number(s.grandTotal ?? s.totalAmount ?? 0), 0) },
+    { name: 'Card', value: filteredSales.filter((s) => s.paymentMethod === 'Card').reduce((sum, s) => sum + Number(s.grandTotal ?? s.totalAmount ?? 0), 0) },
   ].filter((p) => p.value > 0);
 
   const COLORS = ['#10b981', '#06b6d4', '#6366f1', '#f59e0b'];
@@ -89,11 +99,11 @@ export const ReportsView: React.FC = () => {
   const handleExportCSV = () => {
     const csvContent = [
       ['Invoice No', 'Date', 'Customer', 'Doctor', 'Subtotal', 'Tax', 'Grand Total', 'Batch Cost', 'Gross Profit', 'Margin %', 'Payment'],
-      ...sales.map((s) => {
+      ...filteredSales.map((s) => {
         const sGrandTotal = Number(s.grandTotal ?? s.totalAmount ?? 0);
         const sTotalCost = Number(s.totalCost ?? 0);
         const sTotalProfit = Number(s.totalProfit ?? s.netProfit ?? (sGrandTotal - sTotalCost));
-        const sMargin = Number(s.profitMarginPercent ?? (sTotalCost > 0 ? (sTotalProfit / sTotalCost) * 100 : 0));
+        const sMargin = sGrandTotal > 0 ? (sTotalProfit / sGrandTotal) * 100 : 0;
         return [
           s.invoiceNumber,
           s.dateTime,
@@ -116,7 +126,7 @@ export const ReportsView: React.FC = () => {
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.setAttribute('href', url);
-    link.setAttribute('download', `AushadhiX_Sales_Profit_Report_${Date.now()}.csv`);
+    link.setAttribute('download', `AushadhiX_Sales_Report_${startDate}_to_${endDate}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -125,22 +135,45 @@ export const ReportsView: React.FC = () => {
   return (
     <div className="w-full space-y-5 pb-12">
       {/* Header */}
-      <div className="bg-white p-4 rounded-2xl border border-slate-200/90 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div className="bg-white p-4 rounded-2xl border border-slate-200/90 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
           <h2 className="text-lg font-bold text-slate-900 tracking-tight">Sales & Profit Reports</h2>
+          <p className="text-xs text-slate-500 mt-0.5">Filter financial breakdown and realized margins by date range</p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          <div className="flex items-center gap-1.5 bg-slate-50 p-1 rounded-xl border border-slate-200 text-xs">
+            <div className="flex items-center gap-1 bg-white px-2 py-1 rounded-lg border border-slate-200">
+              <span className="text-[10px] font-bold text-slate-400">From:</span>
+              <input
+                type="date"
+                value={startDate}
+                onChange={(e) => setStartDate(e.target.value)}
+                className="text-xs font-semibold text-slate-800 bg-transparent outline-none cursor-pointer"
+              />
+            </div>
+            <span className="text-slate-400 font-bold">to</span>
+            <div className="flex items-center gap-1 bg-white px-2 py-1 rounded-lg border border-slate-200">
+              <span className="text-[10px] font-bold text-slate-400">To:</span>
+              <input
+                type="date"
+                value={endDate}
+                onChange={(e) => setEndDate(e.target.value)}
+                className="text-xs font-semibold text-slate-800 bg-transparent outline-none cursor-pointer"
+              />
+            </div>
+          </div>
+
           <button
             onClick={handleExportCSV}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition"
+            className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition cursor-pointer"
           >
             <Download className="w-3.5 h-3.5 text-emerald-600" />
             <span>Export CSV</span>
           </button>
           <button
             onClick={() => window.print()}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition"
+            className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition cursor-pointer"
           >
             <Printer className="w-3.5 h-3.5" />
             <span>Print Report</span>
@@ -265,7 +298,7 @@ export const ReportsView: React.FC = () => {
               const sGrandTotal = Number(sale.grandTotal ?? sale.totalAmount ?? 0);
               const sTotalCost = Number(sale.totalCost ?? 0);
               const sTotalProfit = Number(sale.totalProfit ?? sale.netProfit ?? (sGrandTotal - sTotalCost));
-              const sMargin = Number(sale.profitMarginPercent ?? (sTotalCost > 0 ? (sTotalProfit / sTotalCost) * 100 : 0));
+              const sMargin = sGrandTotal > 0 ? (sTotalProfit / sGrandTotal) * 100 : 0;
               const primaryItemNames = sale.items?.slice(0, 2).map((it) => it.productName) || [];
               const extraCount = (sale.items?.length || 0) - primaryItemNames.length;
 
@@ -369,10 +402,11 @@ export const ReportsView: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => setSaleToDelete(sale)}
-                        className="p-1 rounded-lg text-slate-400 hover:text-rose-700 hover:bg-rose-50 transition border border-transparent hover:border-rose-200 cursor-pointer"
-                        title="Delete this invoice and restore stock"
+                        className="inline-flex items-center gap-1 font-semibold text-rose-700 hover:text-rose-800 bg-rose-50 hover:bg-rose-100 px-2 py-1 rounded-lg transition cursor-pointer border border-rose-200"
+                        title="Delete this invoice / sales entry and restore stock"
                       >
                         <Trash2 className="w-3.5 h-3.5 text-rose-600" />
+                        <span>Delete</span>
                       </button>
 
                       <button
@@ -497,21 +531,20 @@ export const ReportsView: React.FC = () => {
               </div>
 
               <div className="pt-2 flex items-center justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const toDelete = inspectingSale;
-                    setInspectingSale(null);
-                    setSaleToDelete(toDelete);
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl text-xs font-bold transition shadow-2xs cursor-pointer"
-                  title="Delete this invoice and restore stock"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Delete Invoice</span>
-                </button>
-
                 <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const toDelete = inspectingSale;
+                      setInspectingSale(null);
+                      setSaleToDelete(toDelete);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-300 rounded-xl text-xs font-bold transition shadow-2xs cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5 text-rose-600" />
+                    <span>Delete Invoice</span>
+                  </button>
+
                   <button
                     type="button"
                     onClick={() => {
@@ -519,20 +552,20 @@ export const ReportsView: React.FC = () => {
                       setInspectingSale(null);
                       setEditingSale(saleToEdit);
                     }}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 rounded-xl text-xs font-bold transition shadow-2xs"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 rounded-xl text-xs font-bold transition shadow-2xs cursor-pointer"
                   >
                     <Pencil className="w-3.5 h-3.5 text-amber-700" />
                     <span>Edit Invoice & Rates</span>
                   </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setInspectingSale(null)}
-                    className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-xl transition text-xs"
-                  >
-                    Close
-                  </button>
                 </div>
+
+                <button
+                  type="button"
+                  onClick={() => setInspectingSale(null)}
+                  className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-xl transition cursor-pointer"
+                >
+                  Close
+                </button>
               </div>
             </div>
           </div>
@@ -550,13 +583,14 @@ export const ReportsView: React.FC = () => {
         />
       )}
 
-      {/* Delete Invoice Confirmation Modal with Stock Restitution Preview */}
+      {/* Confirm Delete Invoice Modal */}
       <ConfirmDeleteInvoiceModal
-        isOpen={!!saleToDelete}
         sale={saleToDelete}
+        isOpen={Boolean(saleToDelete)}
         onClose={() => setSaleToDelete(null)}
         onConfirm={async (saleId) => {
           await deleteSale(saleId);
+          setSaleToDelete(null);
         }}
       />
     </div>

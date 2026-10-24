@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
-import { Printer, CheckCircle2, X, Download, ShieldCheck, Pencil, AlertCircle } from 'lucide-react';
+import { Printer, CheckCircle2, X, Download, ShieldCheck, Pencil, AlertCircle, Trash2 } from 'lucide-react';
 import { Sale } from '../types';
 import { usePharmacy } from '../context/PharmacyContext';
 import { EditInvoiceModal } from './EditInvoiceModal';
+import { ConfirmDeleteInvoiceModal } from './ConfirmDeleteInvoiceModal';
 
 interface ReceiptModalProps {
   sale: Sale | null;
@@ -11,9 +12,10 @@ interface ReceiptModalProps {
 }
 
 export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale: initialSale, onClose, onEdit }) => {
-  const { settings } = usePharmacy();
+  const { settings, deleteSale } = usePharmacy();
   const [currentSale, setCurrentSale] = useState<Sale | null>(initialSale);
   const [showEditModal, setShowEditModal] = useState(false);
+  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
 
   // Sync if initialSale prop changes
   React.useEffect(() => {
@@ -48,6 +50,16 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale: initialSale, o
             </div>
 
             <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setShowDeleteConfirm(true)}
+                className="p-1.5 bg-rose-500/80 hover:bg-rose-600 text-white rounded-lg transition cursor-pointer"
+                title="Delete this invoice & sales entry"
+                aria-label="Delete Invoice"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+
               <button
                 type="button"
                 onClick={() => {
@@ -192,7 +204,12 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale: initialSale, o
           <div className="mt-2 p-2 bg-emerald-50 rounded-lg text-[10px] text-emerald-800 border border-emerald-200 no-print">
             <div className="font-bold flex items-center justify-between">
               <span>Batch Profit Recorded (Audit):</span>
-              <span>{Number(sale.totalProfit ?? (sale as any).netProfit ?? 0).toFixed(2)} ({Number(sale.profitMarginPercent ?? (Number(sale.totalCost) > 0 ? (Number(sale.totalProfit ?? (sale as any).netProfit ?? 0) / Number(sale.totalCost)) * 100 : 0)).toFixed(1)}%)</span>
+              <span>₹{Number(sale.totalProfit ?? (sale as any).netProfit ?? 0).toFixed(2)} ({(() => {
+                const grand = Number(sale.grandTotal ?? sale.totalAmount ?? 0);
+                const prof = Number(sale.totalProfit ?? (sale as any).netProfit ?? 0);
+                const margin = grand > 0 ? (prof / grand) * 100 : Number(sale.profitMarginPercent ?? 0);
+                return margin.toFixed(1);
+              })()}%)</span>
             </div>
             <div className="text-emerald-700/80 mt-0.5">
               Cost: {Number(sale.totalCost ?? 0).toFixed(2)} • Exact unit-level batch deduction applied.
@@ -246,6 +263,16 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale: initialSale, o
           <div className="flex items-center gap-2">
             <button
               type="button"
+              onClick={() => setShowDeleteConfirm(true)}
+              title="Delete Invoice"
+              aria-label="Delete Invoice"
+              className="w-9 h-9 flex items-center justify-center bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl transition shadow-2xs cursor-pointer active:scale-95"
+            >
+              <Trash2 className="w-4 h-4 text-rose-600" />
+            </button>
+
+            <button
+              type="button"
               onClick={() => {
                 if (onEdit) {
                   onEdit(sale);
@@ -285,6 +312,20 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale: initialSale, o
           if (onEdit) {
             onEdit(updated);
           }
+        }}
+      />
+    )}
+
+    {/* Confirm Delete Invoice Modal */}
+    {showDeleteConfirm && (
+      <ConfirmDeleteInvoiceModal
+        sale={sale}
+        isOpen={showDeleteConfirm}
+        onClose={() => setShowDeleteConfirm(false)}
+        onConfirm={async (id) => {
+          await deleteSale(id);
+          setShowDeleteConfirm(false);
+          onClose();
         }}
       />
     )}

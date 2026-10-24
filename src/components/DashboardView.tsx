@@ -83,7 +83,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     return todaySales.reduce((sum, s) => sum + Number(s.totalProfit ?? s.netProfit ?? 0), 0);
   }, [todaySales]);
 
-  const todayProfitMargin = todaySalesCost > 0 ? (todaySalesProfit / todaySalesCost) * 100 : 0;
+  const todayProfitMargin = todaySalesRevenue > 0 ? (todaySalesProfit / todaySalesRevenue) * 100 : 0;
   const todayOrdersCount = todaySales.length;
 
   const totalItemsSoldToday = useMemo(() => {
@@ -624,7 +624,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   <span>Estimated Net Profit:</span>
                   <span>
                     +₹{Number(selectedSaleForDetails.totalProfit ?? selectedSaleForDetails.netProfit ?? 0).toFixed(2)}{' '}
-                    {selectedSaleForDetails.profitMarginPercent ? `(${Number(selectedSaleForDetails.profitMarginPercent || 0).toFixed(1)}% margin)` : ''}
+                    {(() => {
+                      const grand = Number(selectedSaleForDetails.grandTotal ?? selectedSaleForDetails.totalAmount ?? 0);
+                      const prof = Number(selectedSaleForDetails.totalProfit ?? selectedSaleForDetails.netProfit ?? 0);
+                      const margin = grand > 0 ? (prof / grand) * 100 : Number(selectedSaleForDetails.profitMarginPercent || 0);
+                      return `(${margin.toFixed(1)}% margin)`;
+                    })()}
                   </span>
                 </div>
               </div>

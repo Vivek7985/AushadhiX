@@ -274,7 +274,7 @@ export interface SaleItem {
   netAmount: number;
   totalCost: number; // totalBaseQuantity * costPerBaseUnit
   profitAmount: number; // netAmount - totalCost
-  profitPercent: number; // (profitAmount / totalCost) * 100
+  profitPercent: number; // Standard Accounting Margin (% of Sale): (profitAmount / netAmount) * 100
 }
 
 export interface Sale {

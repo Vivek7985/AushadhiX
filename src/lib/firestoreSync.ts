@@ -289,15 +289,15 @@ export async function syncBatchToFirestore(batch: ProductBatch): Promise<void> {
 }
 
 export async function syncSaleToFirestore(sale: Sale): Promise<void> {
-  if (isFirestoreQuotaExhausted()) return;
   try {
     const cleanSale = sanitizeForFirestore(sale);
     await setDoc(doc(db, COLLECTIONS.SALES, sale.id), cleanSale, { merge: true });
     console.log('[FirestoreSync] Successfully persisted sale to Cloud Firestore:', sale.id);
   } catch (e) {
     if (!handleQuotaErrorIfPresent(e)) {
-      console.error('[FirestoreSync] syncSale failed:', e);
+      console.warn('[FirestoreSync] syncSale notice, delegating to offline queue:', e);
     }
+    throw e;
   }
 }
 

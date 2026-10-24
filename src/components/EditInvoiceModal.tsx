@@ -114,7 +114,7 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({ sale, onClos
       const baseQty = item.quantityInUnit * item.multiplierToBase;
       const cost = Number((baseQty * item.costPerBaseUnit).toFixed(2));
       const profit = Number((net - cost).toFixed(2));
-      const profitMargin = cost > 0 ? Number(((profit / cost) * 100).toFixed(1)) : 100;
+      const profitMargin = net > 0 ? Number(((profit / net) * 100).toFixed(1)) : 0;
       const tax = Number(((net * item.taxPercent) / 100).toFixed(2));
 
       return {
@@ -145,7 +145,7 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({ sale, onClos
 
     const grandTotal = Number(Math.max(0, subtotal - billDiscount).toFixed(2));
     const totalProfit = Number((grandTotal - totalCost).toFixed(2));
-    const profitMarginPercent = totalCost > 0 ? Number(((totalProfit / totalCost) * 100).toFixed(1)) : 100;
+    const profitMarginPercent = grandTotal > 0 ? Number(((totalProfit / grandTotal) * 100).toFixed(1)) : 0;
 
     return {
       subtotal,

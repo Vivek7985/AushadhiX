@@ -95,6 +95,7 @@ export const POSView: React.FC = () => {
     getFefoBatch,
     getAlternativeProducts,
     processSale,
+    getNextInvoiceNumber,
     addBatch,
     adjustStock,
   } = usePharmacy();
@@ -504,7 +505,7 @@ export const POSView: React.FC = () => {
 
     const grandTotal = Math.max(0, itemsSubtotal - billDiscountAmount);
     const totalProfit = grandTotal - totalCost;
-    const profitMargin = totalCost > 0 ? (totalProfit / totalCost) * 100 : 100;
+    const profitMargin = grandTotal > 0 ? (totalProfit / grandTotal) * 100 : 0;
 
     return {
       items: itemsCalculated,
@@ -2291,6 +2292,14 @@ export const POSView: React.FC = () => {
                   </button>
                 </div>
               )}
+
+              {/* Upcoming Invoice Indicator */}
+              <div className="flex items-center justify-between text-[11px] text-slate-500 px-1 py-0.5">
+                <span>Invoice Series:</span>
+                <span className="font-mono font-bold text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200">
+                  #{getNextInvoiceNumber()}
+                </span>
+              </div>
 
               {/* Complete Sale Button */}
               <button

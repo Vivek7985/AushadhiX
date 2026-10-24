@@ -134,8 +134,8 @@ export const POSQuickAddProductModal: React.FC<POSQuickAddProductModalProps> = (
   const sellingNum = parseFloat(sellingPricePerPack) || 0;
   const purchaseNum = parseFloat(purchaseCostPerPack) || 0;
   const profitMarginPercent =
-    purchaseNum > 0 && sellingNum > purchaseNum
-      ? (((sellingNum - purchaseNum) / purchaseNum) * 100).toFixed(1)
+    sellingNum > 0 && sellingNum > purchaseNum
+      ? (((sellingNum - purchaseNum) / sellingNum) * 100).toFixed(1)
       : '0.0';
 
   const handlePackTypeChange = (type: string) => {

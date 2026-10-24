@@ -28,9 +28,9 @@ const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
 // CRITICAL per firebase skill: The app will fail if firestoreDatabaseId is not specified
 export const activeDatabaseId = firebaseConfig.firestoreDatabaseId;
 
-// Storage key and helpers for Firestore free tier quota management
+// Storage key and helpers for Firestore transient backoff
 export const QUOTA_STORAGE_KEY = 'aushadhix_firestore_quota_exhausted';
-const QUOTA_COOLDOWN_MS = 6 * 60 * 60 * 1000; // 6 hours
+const QUOTA_COOLDOWN_MS = 10 * 1000; // 10 seconds transient backoff only, never block sales
 
 export function isFirestoreQuotaExhausted(): boolean {
   if (typeof window === 'undefined') return false;
@@ -39,7 +39,6 @@ export function isFirestoreQuotaExhausted(): boolean {
     if (!raw) return false;
     const timestamp = parseInt(raw, 10);
     if (isNaN(timestamp)) return false;
-    // Check if cooldown has elapsed (quota resets daily on Google Cloud)
     if (Date.now() - timestamp > QUOTA_COOLDOWN_MS) {
       localStorage.removeItem(QUOTA_STORAGE_KEY);
       return false;
@@ -55,10 +54,8 @@ export function markFirestoreQuotaExhausted(reason?: string) {
   try {
     localStorage.setItem(QUOTA_STORAGE_KEY, Date.now().toString());
     console.warn(
-      `[Firestore] Daily write quota reached for free tier (${reason || 'Free daily write units per project'}). Switched to offline PostgreSQL local database.`
+      `[Firestore] Transient rate notice (${reason || 'temporary'}). Queuing for automatic retry.`
     );
-    // Pause network calls to prevent repeated backoff retries and console errors
-    disableNetwork(db).catch(() => {});
     window.dispatchEvent(new CustomEvent('firestore-quota-status', { detail: { exhausted: true, reason } }));
   } catch {}
 }
@@ -68,14 +65,12 @@ export async function tryReenableFirestoreNetwork(): Promise<boolean> {
     if (typeof window !== 'undefined') {
       localStorage.removeItem(QUOTA_STORAGE_KEY);
     }
-    await enableNetwork(db);
     const ok = await testFirestoreConnection();
     if (ok) {
       window.dispatchEvent(new CustomEvent('firestore-quota-status', { detail: { exhausted: false } }));
     }
     return ok;
-  } catch (e: any) {
-    markFirestoreQuotaExhausted(e?.message || String(e));
+  } catch {
     return false;
   }
 }

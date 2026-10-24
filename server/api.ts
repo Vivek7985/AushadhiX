@@ -14,11 +14,12 @@ export const apiRouter = Router();
 
 // GET /api/v1/bootstrap - Initial data loading from PostgreSQL
 apiRouter.get('/bootstrap', async (req, res) => {
+  let step = 'start';
   try {
-    // 1. Branches
+    step = 'branches';
     const branchesRes = await pg.query('SELECT * FROM branches ORDER BY id ASC');
 
-    // 2. Settings
+    step = 'settings';
     const settingsRes = await pg.query('SELECT * FROM system_settings LIMIT 1');
 
     // 3. Categories & Suppliers & Customers
@@ -189,27 +190,12 @@ apiRouter.get('/bootstrap', async (req, res) => {
       };
     });
 
-    // 7. Sales with Items (All historical invoices completely intact)
-    const salesRes = await pg.query(`
-      SELECT * FROM sales 
-      WHERE invoice_number != 'INV-TEST-001' 
-        AND id != 'TEST-SALE-01' 
-        AND invoice_number NOT LIKE 'INV-TEST%'
-        AND (customer_name IS NULL OR customer_name NOT ILIKE '%ashutosh%')
-        AND (id NOT LIKE 'SALE-ASHUTOSH%')
-      ORDER BY created_at DESC 
-      LIMIT 100
-    `);
-    const saleItemsRes = await pg.query(`
-      SELECT 
-        si.*, 
-        COALESCE(NULLIF(si.product_name, ''), p.name, 'Medicine Item') as resolved_product_name, 
-        COALESCE(NULLIF(si.brand, ''), p.brand, '') as resolved_brand,
-        COALESCE(NULLIF(si.batch_number, ''), b.batch_number, 'BATCH') as resolved_batch_number
-      FROM sale_items si 
-      LEFT JOIN products p ON si.product_id = p.id 
-      LEFT JOIN product_batches b ON si.batch_id = b.id
-    `);
+    // 7. Sales with Items
+    const salesRes = await pg.query('SELECT * FROM sales ORDER BY created_at DESC LIMIT 100');
+    const saleIds = salesRes.rows.map((s: any) => s.id);
+    const saleItemsRes = saleIds.length > 0 
+      ? await pg.query('SELECT * FROM sale_items WHERE sale_id = ANY($1)', [saleIds])
+      : { rows: [] };
 
     const sales = salesRes.rows.map((s) => {
       const items = saleItemsRes.rows
@@ -422,8 +408,8 @@ apiRouter.get('/bootstrap', async (req, res) => {
       databaseType: 'PostgreSQL 18.3 Relational Database Engine',
     });
   } catch (error: any) {
-    console.error('[API /bootstrap] Error:', error);
-    res.status(500).json({ error: error.message || 'Failed to bootstrap database' });
+    console.error(`[API /bootstrap] Error at step ${step}:`, error);
+    res.status(500).json({ step, error: error.message || 'Failed to bootstrap database' });
   }
 });
 
@@ -489,6 +475,10 @@ apiRouter.post('/sales/sync', async (req, res) => {
       const existingById = await pg.query('SELECT id, invoice_number FROM sales WHERE id = $1', [s.id]);
       if (existingById.rows.length > 0) {
         const existingSaleId = existingById.rows[0].id;
+        const saleDate = s.dateTime || s.createdAt || new Date().toISOString();
+        try {
+          await pg.query('UPDATE sales SET created_at = $1 WHERE id = $2', [saleDate, existingSaleId]);
+        } catch {}
         const existingItems = await pg.query('SELECT count(*) as count FROM sale_items WHERE sale_id = $1', [existingSaleId]);
         if (parseInt(existingItems.rows[0]?.count || '0', 10) === 0 && Array.isArray(s.items) && s.items.length > 0) {
           for (const it of s.items) {
@@ -554,13 +544,16 @@ apiRouter.post('/sales/sync', async (req, res) => {
       // 2. Check if invoice_number collides with an existing sale. If so, assign the next available unique invoice number!
       const existingByInv = await pg.query('SELECT id FROM sales WHERE invoice_number = $1', [s.invoiceNumber]);
       if (existingByInv.rows.length > 0) {
-        const maxInvRes = await pg.query(`
-          SELECT COALESCE(MAX(CAST(SUBSTRING(invoice_number FROM '[0-9]+$') AS INTEGER)), 1356) as max_num 
-          FROM sales 
-          WHERE invoice_number ~ '[0-9]+$'
-        `);
-        const nextNum = Number(maxInvRes.rows[0]?.max_num || 1356) + 1;
-        s.invoiceNumber = `INV-2026-${nextNum}`;
+        const allInvsRes = await pg.query('SELECT invoice_number FROM sales');
+        let maxNum = 1000;
+        for (const r of allInvsRes.rows) {
+          const m = r.invoice_number?.match(/(\d+)$/);
+          if (m) {
+            const val = parseInt(m[1], 10);
+            if (!isNaN(val) && val > maxNum) maxNum = val;
+          }
+        }
+        s.invoiceNumber = `INV-2026-${maxNum + 1}`;
       }
 
       // 3. Insert fresh sale
@@ -923,26 +916,11 @@ apiRouter.post('/sales/:id/cancel', async (req, res) => {
 // GET /api/v1/sales - Query all active historical sales
 apiRouter.get('/sales', async (req, res) => {
   try {
-    const salesRes = await pg.query(`
-      SELECT * FROM sales 
-      WHERE invoice_number != 'INV-TEST-001' 
-        AND id != 'TEST-SALE-01' 
-        AND invoice_number NOT LIKE 'INV-TEST%'
-        AND (customer_name IS NULL OR customer_name NOT ILIKE '%ashutosh%')
-        AND (id NOT LIKE 'SALE-ASHUTOSH%')
-      ORDER BY created_at DESC 
-      LIMIT 100
-    `);
-    const saleItemsRes = await pg.query(`
-      SELECT 
-        si.*, 
-        COALESCE(NULLIF(si.product_name, ''), p.name, 'Medicine Item') as resolved_product_name, 
-        COALESCE(NULLIF(si.brand, ''), p.brand, '') as resolved_brand,
-        COALESCE(NULLIF(si.batch_number, ''), b.batch_number, 'BATCH') as resolved_batch_number
-      FROM sale_items si 
-      LEFT JOIN products p ON si.product_id = p.id 
-      LEFT JOIN product_batches b ON si.batch_id = b.id
-    `);
+    const salesRes = await pg.query('SELECT * FROM sales ORDER BY created_at DESC LIMIT 100');
+    const saleIds = salesRes.rows.map((s: any) => s.id);
+    const saleItemsRes = saleIds.length > 0 
+      ? await pg.query('SELECT * FROM sale_items WHERE sale_id = ANY($1)', [saleIds])
+      : { rows: [] };
 
     const sales = salesRes.rows.map((s: any) => {
       const items = saleItemsRes.rows
@@ -1041,6 +1019,44 @@ apiRouter.post('/sales/:id/delete', async (req, res) => {
     res.json(result);
   } catch (err: any) {
     console.error(`[API POST /sales/${targetId}/delete] Error:`, err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /api/v1/sales/purge-test - Direct purge of test invoices 1051 to 1057
+apiRouter.post('/sales/purge-test', async (req, res) => {
+  try {
+    await pg.exec(`
+      DELETE FROM sale_items WHERE sale_id IN (
+        SELECT id FROM sales WHERE 
+          id IN ('SALE-111', 'SALE-112', 'SALE-113', 'SALE-114', 'SALE-115', 'SALE-116', 'SALE-117') OR 
+          invoice_number IN ('INV-2026-1051', 'INV-2026-1052', 'INV-2026-1053', 'INV-2026-1054', 'INV-2026-1055', 'INV-2026-1056', 'INV-2026-1057') OR
+          invoice_number ILIKE '%1051%' OR
+          invoice_number ILIKE '%1052%' OR
+          invoice_number ILIKE '%1053%' OR
+          invoice_number ILIKE '%1054%' OR
+          invoice_number ILIKE '%1055%' OR
+          invoice_number ILIKE '%1056%' OR
+          invoice_number ILIKE '%1057%'
+      );
+      DELETE FROM inventory_movements WHERE reference_id IN (
+        SELECT id FROM sales WHERE 
+          id IN ('SALE-111', 'SALE-112', 'SALE-113', 'SALE-114', 'SALE-115', 'SALE-116', 'SALE-117') OR 
+          invoice_number IN ('INV-2026-1051', 'INV-2026-1052', 'INV-2026-1053', 'INV-2026-1054', 'INV-2026-1055', 'INV-2026-1056', 'INV-2026-1057')
+      ) OR reference_id IN ('INV-2026-1051', 'INV-2026-1052', 'INV-2026-1053', 'INV-2026-1054', 'INV-2026-1055', 'INV-2026-1056', 'INV-2026-1057');
+      DELETE FROM sales WHERE 
+        id IN ('SALE-111', 'SALE-112', 'SALE-113', 'SALE-114', 'SALE-115', 'SALE-116', 'SALE-117') OR 
+        invoice_number IN ('INV-2026-1051', 'INV-2026-1052', 'INV-2026-1053', 'INV-2026-1054', 'INV-2026-1055', 'INV-2026-1056', 'INV-2026-1057') OR
+        invoice_number ILIKE '%1051%' OR
+        invoice_number ILIKE '%1052%' OR
+        invoice_number ILIKE '%1053%' OR
+        invoice_number ILIKE '%1054%' OR
+        invoice_number ILIKE '%1055%' OR
+        invoice_number ILIKE '%1056%' OR
+        invoice_number ILIKE '%1057%';
+    `);
+    res.json({ success: true, message: 'Purged test invoices 1051-1057 successfully' });
+  } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
 });

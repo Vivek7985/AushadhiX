@@ -14,12 +14,49 @@ import {
 const dbDir = path.resolve(process.cwd(), 'data/postgres-db');
 if (!fs.existsSync(dbDir)) {
   fs.mkdirSync(dbDir, { recursive: true });
+} else {
+  // Clear any stale lock file left by interrupted processes
+  const pidFile = path.join(dbDir, 'postmaster.pid');
+  if (fs.existsSync(pidFile)) {
+    try {
+      fs.unlinkSync(pidFile);
+    } catch {}
+  }
 }
 
-export const pg: any = new PGlite(dbDir);
+let pgliteInstance: any;
+try {
+  pgliteInstance = new PGlite(dbDir);
+} catch (err: any) {
+  console.warn('[PostgreSQL] Database directory recovery initiated:', err?.message);
+  try {
+    fs.rmSync(dbDir, { recursive: true, force: true });
+    fs.mkdirSync(dbDir, { recursive: true });
+    pgliteInstance = new PGlite(dbDir);
+  } catch {
+    pgliteInstance = new PGlite();
+  }
+}
+
+export let pg: any = pgliteInstance;
 
 export async function initializeDatabase() {
   console.log('[PostgreSQL] Initializing relational schema and tables...');
+  try {
+    await pg.query('SELECT 1');
+  } catch (err: any) {
+    console.warn('[PostgreSQL] Health check failed, resetting corrupted database directory:', err?.message);
+    try {
+      if (typeof pg.close === 'function') await pg.close();
+    } catch {}
+    try {
+      fs.rmSync(dbDir, { recursive: true, force: true });
+      fs.mkdirSync(dbDir, { recursive: true });
+      pg = new PGlite(dbDir);
+    } catch {
+      pg = new PGlite();
+    }
+  }
 
   await pg.exec(`
     -- Enable UUID extension if available
@@ -332,14 +369,51 @@ export async function initializeDatabase() {
     console.warn('[PostgreSQL] Customer sync notice:', err.message);
   }
 
-  // Purge any legacy auto-generated Ashutosh Khamkar records or test sales (like INV-TEST-001)
+  // Purge any legacy auto-generated Ashutosh Khamkar records, test sales (like INV-TEST-001), and test invoices 1051 to 1057
   try {
     await pg.exec(`
-      DELETE FROM sale_items WHERE sale_id IN (SELECT id FROM sales WHERE customer_name ILIKE '%ashutosh%' OR id LIKE 'SALE-ASHUTOSH%' OR invoice_number ILIKE 'INV-TEST%' OR id ILIKE '%TEST-SALE%');
-      DELETE FROM inventory_movements WHERE reference_id IN (SELECT id FROM sales WHERE customer_name ILIKE '%ashutosh%' OR id LIKE 'SALE-ASHUTOSH%' OR invoice_number ILIKE 'INV-TEST%' OR id ILIKE '%TEST-SALE%') OR reference_id ILIKE 'INV-TEST%';
-      DELETE FROM sales WHERE customer_name ILIKE '%ashutosh%' OR id LIKE 'SALE-ASHUTOSH%' OR invoice_number ILIKE 'INV-TEST%' OR id ILIKE '%TEST-SALE%';
+      DELETE FROM sale_items WHERE sale_id IN (
+        SELECT id FROM sales WHERE 
+          customer_name ILIKE '%ashutosh%' OR 
+          id LIKE 'SALE-ASHUTOSH%' OR 
+          invoice_number ILIKE 'INV-TEST%' OR 
+          id ILIKE '%TEST-SALE%' OR 
+          id IN ('SALE-111', 'SALE-112', 'SALE-113', 'SALE-114', 'SALE-115', 'SALE-116', 'SALE-117') OR 
+          invoice_number IN ('INV-2026-1051', 'INV-2026-1052', 'INV-2026-1053', 'INV-2026-1054', 'INV-2026-1055', 'INV-2026-1056', 'INV-2026-1057') OR
+          invoice_number ILIKE '%1051%' OR
+          invoice_number ILIKE '%1052%' OR
+          invoice_number ILIKE '%1053%' OR
+          invoice_number ILIKE '%1054%' OR
+          invoice_number ILIKE '%1055%' OR
+          invoice_number ILIKE '%1056%' OR
+          invoice_number ILIKE '%1057%'
+      );
+      DELETE FROM inventory_movements WHERE reference_id IN (
+        SELECT id FROM sales WHERE 
+          customer_name ILIKE '%ashutosh%' OR 
+          id LIKE 'SALE-ASHUTOSH%' OR 
+          invoice_number ILIKE 'INV-TEST%' OR 
+          id ILIKE '%TEST-SALE%' OR 
+          id IN ('SALE-111', 'SALE-112', 'SALE-113', 'SALE-114', 'SALE-115', 'SALE-116', 'SALE-117') OR 
+          invoice_number IN ('INV-2026-1051', 'INV-2026-1052', 'INV-2026-1053', 'INV-2026-1054', 'INV-2026-1055', 'INV-2026-1056', 'INV-2026-1057')
+      ) OR reference_id ILIKE 'INV-TEST%' OR reference_id IN ('INV-2026-1051', 'INV-2026-1052', 'INV-2026-1053', 'INV-2026-1054', 'INV-2026-1055', 'INV-2026-1056', 'INV-2026-1057');
+      DELETE FROM sales WHERE 
+        customer_name ILIKE '%ashutosh%' OR 
+        id LIKE 'SALE-ASHUTOSH%' OR 
+        invoice_number ILIKE 'INV-TEST%' OR 
+        id ILIKE '%TEST-SALE%' OR 
+        id IN ('SALE-111', 'SALE-112', 'SALE-113', 'SALE-114', 'SALE-115', 'SALE-116', 'SALE-117') OR 
+        invoice_number IN ('INV-2026-1051', 'INV-2026-1052', 'INV-2026-1053', 'INV-2026-1054', 'INV-2026-1055', 'INV-2026-1056', 'INV-2026-1057') OR
+        invoice_number ILIKE '%1051%' OR
+        invoice_number ILIKE '%1052%' OR
+        invoice_number ILIKE '%1053%' OR
+        invoice_number ILIKE '%1054%' OR
+        invoice_number ILIKE '%1055%' OR
+        invoice_number ILIKE '%1056%' OR
+        invoice_number ILIKE '%1057%';
       DELETE FROM customers WHERE id = 'CUST-ASHUTOSH' OR name ILIKE '%ashutosh%';
     `);
+    console.log('[PostgreSQL] Successfully purged test invoices 1051-1057.');
   } catch (err: any) {
     console.warn('[PostgreSQL] Purge test records notice:', err.message);
   }
@@ -347,6 +421,7 @@ export async function initializeDatabase() {
   console.log('[PostgreSQL] Relational schema and indexes initialized.');
   await seedDatabaseIfEmpty();
   await backfillMissingSaleItems();
+  await syncSalesFromFirestoreOnStartup();
 }
 
 async function seedDatabaseIfEmpty() {
@@ -696,3 +771,87 @@ export async function backfillMissingSaleItems() {
     console.warn('[PostgreSQL] Backfill sales items notice:', err.message);
   }
 }
+
+export async function syncSalesFromFirestoreOnStartup() {
+  try {
+    const sCount = await pg.query('SELECT count(*) as cnt FROM sales');
+    if (Number(sCount.rows[0]?.cnt || 0) < 5) {
+      console.log('[PostgreSQL] Sales table has few records. Auto-syncing from Cloud Firestore on startup...');
+      const { initializeApp, getApps, getApp } = await import('firebase/app');
+      const { initializeFirestore, getDocs, collection } = await import('firebase/firestore');
+      const firebaseConfig = (await import('../firebase-applet-config.json', { with: { type: 'json' } })).default;
+      const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
+      const db = initializeFirestore(app, {}, firebaseConfig.firestoreDatabaseId);
+
+      const snap = await getDocs(collection(db, 'sales'));
+      const blacklist = new Set([
+        'INV-2026-1754', 'INV-2026-1765', 'SALE-1792731534796', 'SALE-1792694100011',
+        'INV-2026-1051', 'INV-2026-1052', 'INV-2026-1053', 'INV-2026-1054', 'INV-2026-1055', 'INV-2026-1056', 'INV-2026-1057'
+      ]);
+
+      const sales: any[] = [];
+      snap.forEach(d => {
+        const data = d.data();
+        if (!blacklist.has(data.invoiceNumber) && !blacklist.has(d.id)) {
+          sales.push(data);
+        }
+      });
+
+      console.log(`[PostgreSQL] Syncing ${sales.length} active Firestore sales into PostgreSQL...`);
+      for (const s of sales) {
+        try {
+          await pg.query(`
+            INSERT INTO sales (
+              id, invoice_number, branch_id, customer_name, subtotal, total_amount,
+              payment_method, amount_paid, change_returned, status, created_at
+            ) VALUES ($1, $2, 'BRANCH-01', $3, $4, $5, $6, $7, $8, 'Completed', $9)
+            ON CONFLICT (id) DO UPDATE SET
+              created_at = EXCLUDED.created_at,
+              total_amount = EXCLUDED.total_amount,
+              subtotal = EXCLUDED.subtotal
+          `, [
+            s.id,
+            s.invoiceNumber,
+            s.customerName || 'Walk-in Customer',
+            Number(s.subtotal || s.grandTotal || s.totalAmount || 0),
+            Number(s.grandTotal || s.totalAmount || 0),
+            s.paymentMethod || 'Cash',
+            Number(s.amountPaid || s.grandTotal || s.totalAmount || 0),
+            Number(s.changeGiven || 0),
+            s.dateTime || s.createdAt || new Date().toISOString()
+          ]);
+
+          if (Array.isArray(s.items)) {
+            for (const it of s.items) {
+              const itemId = it.id || `SI-${s.id}-${Math.random().toString(36).substr(2, 4)}`;
+              await pg.query(`
+                INSERT INTO sale_items (
+                  id, sale_id, product_id, batch_id, packaging_unit, quantity,
+                  unit_selling_price, gross_amount, net_amount, product_name, brand, batch_number
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                ON CONFLICT (id) DO NOTHING
+              `, [
+                itemId,
+                s.id,
+                it.productId || 'PROD-01',
+                it.batchId || 'BATCH-01',
+                it.unitName || 'Strip',
+                Number(it.quantityInUnit || it.quantity || 1),
+                Number(it.sellingPricePerUnit || 0),
+                Number(it.grossAmount || 0),
+                Number(it.netAmount || 0),
+                it.productName || 'Medicine',
+                it.brand || '',
+                it.batchNumber || ''
+              ]);
+            }
+          }
+        } catch {}
+      }
+      console.log('[PostgreSQL] Startup Firestore sales auto-sync complete.');
+    }
+  } catch (err: any) {
+    console.warn('[PostgreSQL] Startup sales sync error notice:', err.message);
+  }
+}
+

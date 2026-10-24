@@ -83,7 +83,7 @@ export function getProductSingleTabletPricing(
   }
 
   const singleProfit = Math.max(0, Number((singleSellingPrice - singleCostPrice).toFixed(2)));
-  const singleProfitMargin = singleCostPrice > 0 ? (singleProfit / singleCostPrice) * 100 : 0;
+  const singleProfitMargin = singleSellingPrice > 0 ? (singleProfit / singleSellingPrice) * 100 : 0;
 
   const lowerUnit = baseUnitName.toLowerCase();
   let unitShort = 'tab';

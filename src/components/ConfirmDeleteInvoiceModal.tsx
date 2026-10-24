@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Trash2, AlertTriangle, ArrowRight, RotateCcw, X, CheckCircle2, PackageCheck } from 'lucide-react';
+import { Trash2, AlertTriangle, RotateCcw, X, CheckCircle2, PackageCheck } from 'lucide-react';
 import { Sale } from '../types';
 
 interface ConfirmDeleteInvoiceModalProps {
@@ -28,12 +28,12 @@ export const ConfirmDeleteInvoiceModal: React.FC<ConfirmDeleteInvoiceModalProps>
     try {
       setIsDeleting(true);
       await onConfirm(sale.id);
-      setSuccessMessage(`Invoice #${sale.invoiceNumber} removed. Stock restored & today's sales adjusted.`);
+      setSuccessMessage(`Invoice #${sale.invoiceNumber} deleted. Sales entry removed & stock restored.`);
       setTimeout(() => {
         setSuccessMessage(null);
         setIsDeleting(false);
         onClose();
-      }, 1200);
+      }, 1000);
     } catch (err) {
       console.error('Delete failed:', err);
       setIsDeleting(false);
@@ -54,7 +54,7 @@ export const ConfirmDeleteInvoiceModal: React.FC<ConfirmDeleteInvoiceModalProps>
               <Trash2 className="w-5 h-5" />
             </div>
             <div>
-              <h3 className="font-bold text-base tracking-tight leading-tight">Delete Invoice & Restore Stock</h3>
+              <h3 className="font-bold text-base tracking-tight leading-tight">Delete Invoice / Sales Entry</h3>
               <p className="text-xs text-rose-100 font-mono mt-0.5">Invoice #{sale.invoiceNumber}</p>
             </div>
           </div>
@@ -81,6 +81,19 @@ export const ConfirmDeleteInvoiceModal: React.FC<ConfirmDeleteInvoiceModalProps>
             </div>
           ) : (
             <>
+              {/* Prominent Deletion Warning */}
+              <div className="flex items-start gap-3 p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-950">
+                <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <span className="font-bold block text-rose-900 text-sm">
+                    This will delete this sales entry from the system.
+                  </span>
+                  <p className="text-xs text-rose-800 leading-relaxed">
+                    Invoice <strong className="font-semibold">#{sale.invoiceNumber}</strong> and its billing record will be permanently deleted from the database. New sales will follow the active invoice number series rather than continuing from the deleted one.
+                  </p>
+                </div>
+              </div>
+
               {/* Invoice Summary Box */}
               <div className="bg-slate-50 rounded-xl p-3.5 border border-slate-200 text-xs space-y-2">
                 <div className="flex justify-between items-center text-slate-500">
@@ -108,7 +121,7 @@ export const ConfirmDeleteInvoiceModal: React.FC<ConfirmDeleteInvoiceModalProps>
                   <span>Automatic Inventory Restitution ({items.length} item{items.length === 1 ? '' : 's'})</span>
                 </div>
                 <p className="text-[11px] text-emerald-800 leading-relaxed">
-                  Deleting this sale will automatically add the sold quantities back to their respective batch stocks in the database:
+                  Deleting this sales entry will automatically return the sold medicines back to batch inventory:
                 </p>
                 <div className="space-y-1.5 max-h-36 overflow-y-auto pt-1">
                   {items.map((it, idx) => {
@@ -137,9 +150,9 @@ export const ConfirmDeleteInvoiceModal: React.FC<ConfirmDeleteInvoiceModalProps>
               <div className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
                 <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                 <div className="space-y-1 leading-relaxed">
-                  <span className="font-bold block text-amber-950">Today's Sales & Metrics Adjustment</span>
+                  <span className="font-bold block text-amber-950">Revenue & Profit Metrics Update</span>
                   <p className="text-[11px] text-amber-900">
-                    This will immediately deduct <strong className="font-bold">₹{totalAmount.toFixed(2)}</strong> from today's revenue and <strong className="font-bold">₹{totalProfit.toFixed(2)}</strong> from today's profit margin across all dashboard widgets.
+                    Deducts <strong className="font-bold">₹{totalAmount.toFixed(2)}</strong> from revenue and <strong className="font-bold">₹{totalProfit.toFixed(2)}</strong> from net profit across reports and dashboard.
                   </p>
                 </div>
               </div>
@@ -147,32 +160,32 @@ export const ConfirmDeleteInvoiceModal: React.FC<ConfirmDeleteInvoiceModalProps>
           )}
         </div>
 
-        {/* Footer Actions */}
+        {/* Footer Actions with Cancel and Delete options */}
         {!successMessage && (
-          <div className="p-4 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2.5">
+          <div className="p-4 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-3">
             <button
               type="button"
               onClick={onClose}
               disabled={isDeleting}
-              className="px-4 py-2 rounded-xl border border-slate-200 text-slate-700 bg-white hover:bg-slate-100 text-xs font-semibold transition cursor-pointer"
+              className="px-4 py-2.5 rounded-xl border border-slate-300 text-slate-700 bg-white hover:bg-slate-100 text-xs font-semibold transition cursor-pointer"
             >
-              Keep Invoice (Cancel)
+              Cancel
             </button>
             <button
               type="button"
               onClick={handleConfirm}
               disabled={isDeleting}
-              className="flex items-center gap-2 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 active:bg-rose-800 text-white text-xs font-bold transition shadow-xs cursor-pointer disabled:opacity-60"
+              className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 active:bg-rose-800 text-white text-xs font-bold transition shadow-xs cursor-pointer disabled:opacity-60"
             >
               {isDeleting ? (
                 <>
                   <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                  <span>Deleting & Restoring Stock...</span>
+                  <span>Deleting Sales Entry...</span>
                 </>
               ) : (
                 <>
                   <Trash2 className="w-3.5 h-3.5" />
-                  <span>Confirm Delete & Restore Stock</span>
+                  <span>Delete Sales Entry</span>
                 </>
               )}
             </button>
@@ -182,3 +195,4 @@ export const ConfirmDeleteInvoiceModal: React.FC<ConfirmDeleteInvoiceModalProps>
     </div>
   );
 };
+
