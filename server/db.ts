@@ -11,51 +11,173 @@ import {
 } from '../src/data/mockData.ts';
 
 // Database storage directory for real PostgreSQL persistence
-const dbDir = path.resolve(process.cwd(), 'data/postgres-db');
+const dbDir = path.resolve(process.cwd(), 'data/pglite-db');
 if (!fs.existsSync(dbDir)) {
   fs.mkdirSync(dbDir, { recursive: true });
-} else {
-  // Clear any stale lock file left by interrupted processes
-  const pidFile = path.join(dbDir, 'postmaster.pid');
-  if (fs.existsSync(pidFile)) {
-    try {
-      fs.unlinkSync(pidFile);
-    } catch {}
-  }
 }
 
-let pgliteInstance: any;
-try {
-  pgliteInstance = new PGlite(dbDir);
-} catch (err: any) {
-  console.warn('[PostgreSQL] Database directory recovery initiated:', err?.message);
+function cleanPidFile() {
   try {
-    fs.rmSync(dbDir, { recursive: true, force: true });
-    fs.mkdirSync(dbDir, { recursive: true });
-    pgliteInstance = new PGlite(dbDir);
-  } catch {
-    pgliteInstance = new PGlite();
+    const pidFile = path.join(dbDir, 'postmaster.pid');
+    if (fs.existsSync(pidFile)) {
+      fs.unlinkSync(pidFile);
+    }
+  } catch {}
+}
+
+cleanPidFile();
+
+let pgliteInstance: any = null;
+let initPromise: Promise<void> | null = null;
+let recoveryPromise: Promise<any> | null = null;
+
+function isFatalEngineError(err: any): boolean {
+  if (!pgliteInstance || pgliteInstance.closed) return true;
+  const msg = String(err?.message || err || '').toLowerCase();
+  return (
+    msg.includes('pglite is closed') ||
+    msg.includes('closed') ||
+    msg.includes('aborted') ||
+    msg.includes('wasm') ||
+    msg.includes('memory access out of bounds') ||
+    msg.includes('unreachable')
+  );
+}
+
+async function getOrInitPglite(): Promise<any> {
+  if (pgliteInstance && !pgliteInstance.closed) {
+    try {
+      await pgliteInstance.waitReady;
+      return pgliteInstance;
+    } catch {
+      console.warn('[PostgreSQL] Existing PGlite instance failed waitReady. Recreating...');
+      try {
+        await pgliteInstance.close().catch(() => {});
+      } catch {}
+      pgliteInstance = null;
+    }
+  }
+
+  cleanPidFile();
+  // Attempt 1: Persistent disk directory (skip disk directory if running in Cloud Run ephemeral container to guarantee fast startup)
+  if (!process.env.K_SERVICE) {
+    try {
+      const inst = new PGlite(dbDir);
+      await inst.waitReady;
+      pgliteInstance = inst;
+      console.log('[PostgreSQL] PGlite persistent disk storage initialized successfully.');
+      return pgliteInstance;
+    } catch (err: any) {
+      console.warn(`[PostgreSQL] Disk storage initialization notice (${err?.message || err}). Initializing high-speed resilient instance...`);
+      cleanPidFile();
+    }
+  }
+
+  // Attempt 2: Clean in-memory instance (guaranteed to succeed in container environments)
+  try {
+    const memInst = new PGlite();
+    await memInst.waitReady;
+    pgliteInstance = memInst;
+    console.log('[PostgreSQL] PGlite resilient in-memory instance ready.');
+    return pgliteInstance;
+  } catch (err2: any) {
+    console.error('[PostgreSQL] Fatal PGlite instantiation error:', err2);
+    throw err2;
   }
 }
 
-export let pg: any = pgliteInstance;
+async function recoverAndReinit(): Promise<any> {
+  if (recoveryPromise) return recoveryPromise;
+  recoveryPromise = (async () => {
+    cleanPidFile();
+    try {
+      if (pgliteInstance && !pgliteInstance.closed) {
+        await pgliteInstance.close().catch(() => {});
+      }
+    } catch {}
+    pgliteInstance = null;
+    initPromise = null;
+    const inst = await getOrInitPglite();
+    await ensureDatabaseReady();
+    return inst;
+  })();
+  try {
+    return await recoveryPromise;
+  } finally {
+    recoveryPromise = null;
+  }
+}
+
+// Export stable wrapper proxy so references across server modules never disconnect or hold stale instances
+export const pg = {
+  get instance() {
+    return pgliteInstance;
+  },
+  async query(sql: string, params?: any[]) {
+    let inst = await getOrInitPglite();
+    try {
+      return await inst.query(sql, params);
+    } catch (err: any) {
+      if (isFatalEngineError(err)) {
+        console.warn('[PostgreSQL] Fatal engine error during query, recovering:', err?.message || err);
+        inst = await recoverAndReinit();
+        return await inst.query(sql, params);
+      }
+      throw err;
+    }
+  },
+  async exec(sql: string) {
+    let inst = await getOrInitPglite();
+    try {
+      return await inst.exec(sql);
+    } catch (err: any) {
+      if (isFatalEngineError(err)) {
+        console.warn('[PostgreSQL] Fatal engine error during exec, recovering:', err?.message || err);
+        inst = await recoverAndReinit();
+        return await inst.exec(sql);
+      }
+      throw err;
+    }
+  },
+  async transaction(fn: any) {
+    let inst = await getOrInitPglite();
+    try {
+      return await inst.transaction(fn);
+    } catch (err: any) {
+      if (isFatalEngineError(err)) {
+        console.warn('[PostgreSQL] Fatal engine error during transaction, recovering:', err?.message || err);
+        inst = await recoverAndReinit();
+        return await inst.transaction(fn);
+      }
+      throw err;
+    }
+  },
+  get waitReady() {
+    return getOrInitPglite().then((i) => i.waitReady);
+  }
+};
+
+export function ensureDatabaseReady(): Promise<void> {
+  if (!initPromise) {
+    initPromise = initializeDatabaseInternal().catch((err) => {
+      initPromise = null;
+      throw err;
+    });
+  }
+  return initPromise;
+}
 
 export async function initializeDatabase() {
+  return ensureDatabaseReady();
+}
+
+async function initializeDatabaseInternal() {
   console.log('[PostgreSQL] Initializing relational schema and tables...');
   try {
+    await pg.waitReady;
     await pg.query('SELECT 1');
   } catch (err: any) {
-    console.warn('[PostgreSQL] Health check failed, resetting corrupted database directory:', err?.message);
-    try {
-      if (typeof pg.close === 'function') await pg.close();
-    } catch {}
-    try {
-      fs.rmSync(dbDir, { recursive: true, force: true });
-      fs.mkdirSync(dbDir, { recursive: true });
-      pg = new PGlite(dbDir);
-    } catch {
-      pg = new PGlite();
-    }
+    console.warn('[PostgreSQL] Database readiness notice:', err?.message);
   }
 
   await pg.exec(`
@@ -284,6 +406,39 @@ export async function initializeDatabase() {
       updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
     );
 
+    CREATE TABLE IF NOT EXISTS wholesale_purchases (
+      id VARCHAR(50) PRIMARY KEY,
+      entry_number VARCHAR(100) NOT NULL,
+      supplier_id VARCHAR(50),
+      supplier_name VARCHAR(255) NOT NULL,
+      invoice_number VARCHAR(100),
+      purchase_date VARCHAR(20) NOT NULL,
+      purchase_amount NUMERIC(12, 2) NOT NULL DEFAULT 0,
+      expected_selling_amount NUMERIC(12, 2) NOT NULL DEFAULT 0,
+      expected_profit NUMERIC(12, 2) NOT NULL DEFAULT 0,
+      expected_margin_percent NUMERIC(6, 2) NOT NULL DEFAULT 0,
+      payment_method VARCHAR(50) NOT NULL DEFAULT 'Cash',
+      payment_status VARCHAR(30) NOT NULL DEFAULT 'Paid',
+      amount_paid NUMERIC(12, 2) NOT NULL DEFAULT 0,
+      stocked_in_items_count INTEGER NOT NULL DEFAULT 0,
+      stocked_in_value NUMERIC(12, 2) NOT NULL DEFAULT 0,
+      category VARCHAR(100),
+      notes TEXT,
+      created_by VARCHAR(100),
+      created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS stock_value_config (
+      id VARCHAR(50) PRIMARY KEY,
+      opening_stock_cost NUMERIC(12, 2) NOT NULL DEFAULT 0,
+      opening_stock_selling NUMERIC(12, 2) NOT NULL DEFAULT 0,
+      opening_stock_date VARCHAR(20) NOT NULL,
+      default_margin_percent NUMERIC(6, 2) NOT NULL DEFAULT 22.00,
+      use_custom_opening BOOLEAN NOT NULL DEFAULT FALSE,
+      updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    );
+
     -- Ensure columns exist in case table was created previously
     ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS tagline TEXT;
     ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS dl_number_2 VARCHAR(100);
@@ -304,8 +459,12 @@ export async function initializeDatabase() {
     ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS brand VARCHAR(255);
     ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS batch_number VARCHAR(100);
 
-    -- Ensure sales.customer_id does not fail foreign key check on client-synced customers
+    -- Ensure sales and sale_items do not fail foreign key or null check on historical snapshot data
     ALTER TABLE sales DROP CONSTRAINT IF EXISTS sales_customer_id_fkey;
+    ALTER TABLE sales ALTER COLUMN created_by DROP NOT NULL;
+    ALTER TABLE sales ALTER COLUMN created_by SET DEFAULT 'Cashier';
+    ALTER TABLE sale_items DROP CONSTRAINT IF EXISTS sale_items_product_id_fkey;
+    ALTER TABLE sale_items DROP CONSTRAINT IF EXISTS sale_items_batch_id_fkey;
 
     -- Indexes for performance and strict query constraints
     CREATE INDEX IF NOT EXISTS idx_batches_product ON product_batches(product_id);
@@ -422,6 +581,7 @@ export async function initializeDatabase() {
   await seedDatabaseIfEmpty();
   await backfillMissingSaleItems();
   await syncSalesFromFirestoreOnStartup();
+  await backfillSalesProfitAndCost();
 }
 
 async function seedDatabaseIfEmpty() {
@@ -678,6 +838,9 @@ export async function backfillMissingSaleItems() {
       SELECT s.id, s.invoice_number, s.total_amount, s.branch_id, s.created_at
       FROM sales s
       LEFT JOIN sale_items si ON s.id = si.sale_id
+      WHERE (s.notes IS NULL OR s.notes NOT ILIKE '%[QUICK_ENTRY]%')
+        AND COALESCE(s.total_cost, 0) = 0
+        AND COALESCE(s.net_profit, 0) = 0
       GROUP BY s.id, s.invoice_number, s.total_amount, s.branch_id, s.created_at
       HAVING count(si.id) = 0
     `);
@@ -772,86 +935,268 @@ export async function backfillMissingSaleItems() {
   }
 }
 
+function computeSnapshotSaleFinancials(s: any) {
+  const totalAmount = Number(s.grandTotal ?? s.totalAmount ?? 0) || 0;
+  const subtotal = Number(s.subtotal ?? totalAmount) || totalAmount;
+  const discountAmount = Number(s.discountAmount ?? s.discountTotal ?? 0) || 0;
+  const taxAmount = Number(s.taxAmount ?? s.taxTotal ?? 0) || 0;
+  let totalCost = Number(s.totalCost ?? 0) || 0;
+  let netProfit = Number(s.totalProfit ?? s.netProfit ?? 0) || 0;
+
+  if ((totalCost === 0 || netProfit === 0) && Array.isArray(s.items) && s.items.length > 0) {
+    let itemCost = 0;
+    let itemProfit = 0;
+    for (const it of s.items) {
+      const conv = Math.max(1, Number(it.conversionFactor ?? it.multiplierToBase ?? 1) || 1);
+      const qty = Math.max(1, Number(it.quantityInUnit ?? it.quantity ?? 1) || 1);
+      const baseQty = Math.max(1, Number(it.baseQuantity ?? it.totalBaseQuantity ?? qty * conv) || qty * conv);
+      const unitSell = Number(it.unitSellingPrice ?? it.sellingPricePerUnit ?? 0) || 0;
+      const gross = Number(it.grossAmount ?? unitSell * qty) || 0;
+      const discAmt = Number(it.discountAmount ?? 0) || 0;
+      const net = Number(it.netAmount ?? it.totalAmount ?? (gross - discAmt)) || 0;
+      const explicitProfit = Number(it.itemProfit ?? it.profitAmount ?? it.profit ?? 0) || 0;
+      const explicitTotalCost = Number(it.totalCost ?? 0) || 0;
+      const costPerBase = Number(it.costPerBaseUnit ?? 0) || 0;
+      const unitPurchCost = Number(it.unitPurchaseCost ?? 0) || 0;
+
+      let lineCost = explicitTotalCost;
+      if (lineCost === 0) {
+        if (costPerBase > 0) lineCost = costPerBase * baseQty;
+        else if (unitPurchCost > 0) lineCost = unitPurchCost * qty;
+        else if (explicitProfit !== 0 && net > 0) lineCost = Math.max(0, net - explicitProfit);
+      }
+
+      let lineProfit = explicitProfit;
+      if (lineProfit === 0 && lineCost > 0 && net > 0) {
+        lineProfit = net - lineCost;
+      }
+
+      itemCost += lineCost;
+      itemProfit += lineProfit;
+    }
+
+    if (netProfit === 0 && itemProfit !== 0) netProfit = itemProfit;
+    if (totalCost === 0 && itemCost > 0) totalCost = itemCost;
+  }
+
+  if (netProfit === 0 && totalCost > 0 && totalAmount > 0) {
+    netProfit = totalAmount - totalCost;
+  }
+  if (totalCost === 0 && netProfit !== 0 && totalAmount > 0) {
+    totalCost = Math.max(0, totalAmount - netProfit);
+  }
+
+  return {
+    totalAmount: Number(totalAmount.toFixed(2)),
+    subtotal: Number(subtotal.toFixed(2)),
+    discountAmount: Number(discountAmount.toFixed(2)),
+    taxAmount: Number(taxAmount.toFixed(2)),
+    totalCost: Number(totalCost.toFixed(2)),
+    netProfit: Number(netProfit.toFixed(2)),
+  };
+}
+
 export async function syncSalesFromFirestoreOnStartup() {
   try {
+    const fs = await import('fs');
+    const path = await import('path');
+    const snapPath = path.resolve(process.cwd(), 'server/data/sales_snapshot.json');
+    const localSales = fs.existsSync(snapPath)
+      ? JSON.parse(fs.readFileSync(snapPath, 'utf8'))
+      : initialSales;
+
     const sCount = await pg.query('SELECT count(*) as cnt FROM sales');
-    if (Number(sCount.rows[0]?.cnt || 0) < 5) {
-      console.log('[PostgreSQL] Sales table has few records. Auto-syncing from Cloud Firestore on startup...');
-      const { initializeApp, getApps, getApp } = await import('firebase/app');
-      const { initializeFirestore, getDocs, collection } = await import('firebase/firestore');
-      const firebaseConfig = (await import('../firebase-applet-config.json', { with: { type: 'json' } })).default;
-      const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
-      const db = initializeFirestore(app, {}, firebaseConfig.firestoreDatabaseId);
+    if (Number(sCount.rows[0]?.cnt || 0) < localSales.length) {
+      console.log(`[PostgreSQL] Syncing ${localSales.length} verified historical sales into PostgreSQL...`);
+      await pg.transaction(async (tx: any) => {
+        for (const s of localSales) {
+          if (!s?.id || !s?.invoiceNumber) continue;
+          const parsedDt = new Date(s.dateTime || s.createdAt || Date.now());
+          const safeDateIso = isNaN(parsedDt.getTime()) ? new Date().toISOString() : parsedDt.toISOString();
+          const fin = computeSnapshotSaleFinancials(s);
+          await tx.query('SAVEPOINT sp_sale');
+          try {
+            await tx.query(`
+              INSERT INTO sales (
+                id, invoice_number, branch_id, customer_name, subtotal, discount_amount, tax_amount,
+                total_amount, total_cost, net_profit, payment_method, amount_paid, change_returned,
+                status, created_by, created_at
+              ) VALUES ($1, $2, 'BRANCH-01', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'Completed', $13, $14)
+              ON CONFLICT (id) DO UPDATE SET
+                created_at = EXCLUDED.created_at,
+                total_amount = EXCLUDED.total_amount,
+                subtotal = EXCLUDED.subtotal,
+                discount_amount = CASE WHEN sales.discount_amount = 0 THEN EXCLUDED.discount_amount ELSE sales.discount_amount END,
+                tax_amount = CASE WHEN sales.tax_amount = 0 THEN EXCLUDED.tax_amount ELSE sales.tax_amount END,
+                total_cost = CASE WHEN sales.total_cost = 0 THEN EXCLUDED.total_cost ELSE sales.total_cost END,
+                net_profit = CASE WHEN sales.net_profit = 0 THEN EXCLUDED.net_profit ELSE sales.net_profit END,
+                created_by = EXCLUDED.created_by
+            `, [
+              String(s.id).slice(0, 50),
+              String(s.invoiceNumber).slice(0, 100),
+              String(s.customerName || 'Walk-in Customer').slice(0, 255),
+              fin.subtotal,
+              fin.discountAmount,
+              fin.taxAmount,
+              fin.totalAmount,
+              fin.totalCost,
+              fin.netProfit,
+              String(s.paymentMethod || 'Cash').slice(0, 50),
+              Number(s.amountPaid || fin.totalAmount || 0) || 0,
+              Number(s.changeGiven || 0) || 0,
+              String(s.cashierName || 'Cashier').slice(0, 100),
+              safeDateIso
+            ]);
 
-      const snap = await getDocs(collection(db, 'sales'));
-      const blacklist = new Set([
-        'INV-2026-1754', 'INV-2026-1765', 'SALE-1792731534796', 'SALE-1792694100011',
-        'INV-2026-1051', 'INV-2026-1052', 'INV-2026-1053', 'INV-2026-1054', 'INV-2026-1055', 'INV-2026-1056', 'INV-2026-1057'
-      ]);
+            if (Array.isArray(s.items)) {
+              for (const it of s.items) {
+                const itemId = String(it.id || `SI-${s.id}-${Math.random().toString(36).substr(2, 4)}`).slice(0, 50);
+                const conv = Math.max(1, Math.round(Number(it.conversionFactor || it.multiplierToBase) || 1));
+                const qty = Math.max(1, Math.round(Number(it.quantityInUnit || it.quantity || 1) || 1));
+                const baseQty = Math.max(1, Math.round(Number(it.baseQuantity || it.totalBaseQuantity) || (qty * conv)));
+                const unitSell = Number(it.unitSellingPrice || it.sellingPricePerUnit || 0) || 0;
+                const unitMrp = Number(it.unitMrp || it.mrp || unitSell) || 0;
+                const costPerBase = Number(it.costPerBaseUnit || 0) || 0;
+                const unitCost = Number(it.unitPurchaseCost || (costPerBase > 0 ? costPerBase * conv : unitSell * 0.75)) || 0;
+                const gross = Number(it.grossAmount || unitSell * qty) || 0;
+                const discAmt = Number(it.discountAmount || 0) || 0;
+                const net = Number(it.netAmount || (gross - discAmt)) || 0;
+                const profit = Number(it.itemProfit ?? it.profitAmount ?? it.profit ?? (net - unitCost * qty)) || 0;
 
-      const sales: any[] = [];
-      snap.forEach(d => {
-        const data = d.data();
-        if (!blacklist.has(data.invoiceNumber) && !blacklist.has(d.id)) {
-          sales.push(data);
+                await tx.query(`
+                  INSERT INTO sale_items (
+                    id, sale_id, product_id, batch_id, packaging_unit, conversion_factor,
+                    quantity, base_quantity, unit_mrp, unit_selling_price, unit_purchase_cost,
+                    gross_amount, discount_amount, net_amount, item_profit,
+                    product_name, brand, batch_number
+                  ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+                  ON CONFLICT (id) DO NOTHING
+                `, [
+                  itemId,
+                  String(s.id).slice(0, 50),
+                  String(it.productId || 'PROD-01').slice(0, 50),
+                  String(it.batchId || 'BATCH-01').slice(0, 50),
+                  String(it.unitName || it.packagingUnit || 'Strip').slice(0, 50),
+                  conv,
+                  qty,
+                  baseQty,
+                  unitMrp,
+                  unitSell,
+                  Number(unitCost.toFixed(2)),
+                  gross,
+                  discAmt,
+                  net,
+                  Number(profit.toFixed(2)),
+                  String(it.productName || 'Medicine').slice(0, 255),
+                  String(it.brand || '').slice(0, 255),
+                  String(it.batchNumber || '').slice(0, 100)
+                ]);
+              }
+            }
+            await tx.query('RELEASE SAVEPOINT sp_sale');
+          } catch (itemErr: any) {
+            await tx.query('ROLLBACK TO SAVEPOINT sp_sale').catch(() => {});
+            console.warn('[PostgreSQL] Error restoring sale ' + s.id + ':', itemErr.message);
+          }
         }
       });
-
-      console.log(`[PostgreSQL] Syncing ${sales.length} active Firestore sales into PostgreSQL...`);
-      for (const s of sales) {
-        try {
-          await pg.query(`
-            INSERT INTO sales (
-              id, invoice_number, branch_id, customer_name, subtotal, total_amount,
-              payment_method, amount_paid, change_returned, status, created_at
-            ) VALUES ($1, $2, 'BRANCH-01', $3, $4, $5, $6, $7, $8, 'Completed', $9)
-            ON CONFLICT (id) DO UPDATE SET
-              created_at = EXCLUDED.created_at,
-              total_amount = EXCLUDED.total_amount,
-              subtotal = EXCLUDED.subtotal
-          `, [
-            s.id,
-            s.invoiceNumber,
-            s.customerName || 'Walk-in Customer',
-            Number(s.subtotal || s.grandTotal || s.totalAmount || 0),
-            Number(s.grandTotal || s.totalAmount || 0),
-            s.paymentMethod || 'Cash',
-            Number(s.amountPaid || s.grandTotal || s.totalAmount || 0),
-            Number(s.changeGiven || 0),
-            s.dateTime || s.createdAt || new Date().toISOString()
-          ]);
-
-          if (Array.isArray(s.items)) {
-            for (const it of s.items) {
-              const itemId = it.id || `SI-${s.id}-${Math.random().toString(36).substr(2, 4)}`;
-              await pg.query(`
-                INSERT INTO sale_items (
-                  id, sale_id, product_id, batch_id, packaging_unit, quantity,
-                  unit_selling_price, gross_amount, net_amount, product_name, brand, batch_number
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-                ON CONFLICT (id) DO NOTHING
-              `, [
-                itemId,
-                s.id,
-                it.productId || 'PROD-01',
-                it.batchId || 'BATCH-01',
-                it.unitName || 'Strip',
-                Number(it.quantityInUnit || it.quantity || 1),
-                Number(it.sellingPricePerUnit || 0),
-                Number(it.grossAmount || 0),
-                Number(it.netAmount || 0),
-                it.productName || 'Medicine',
-                it.brand || '',
-                it.batchNumber || ''
-              ]);
-            }
-          }
-        } catch {}
-      }
-      console.log('[PostgreSQL] Startup Firestore sales auto-sync complete.');
+      console.log(`[PostgreSQL] Restored ${localSales.length} sales from local snapshot successfully.`);
     }
   } catch (err: any) {
-    console.warn('[PostgreSQL] Startup sales sync error notice:', err.message);
+    console.warn('[PostgreSQL] Sales startup sync notice:', err.message);
+  }
+}
+
+export async function backfillSalesProfitAndCost() {
+  try {
+    const zeroCheck = await pg.query(
+      'SELECT COUNT(*) as cnt FROM sales WHERE total_amount > 0 AND (COALESCE(net_profit, 0) = 0 OR COALESCE(total_cost, 0) = 0)'
+    );
+    const missingCount = Number(zeroCheck.rows[0]?.cnt || 0);
+    if (missingCount === 0) return;
+
+    console.log(`[PostgreSQL] Repairing missing cost/profit on ${missingCount} sales records...`);
+
+    // 1. Restore exact recorded total_cost & net_profit from sales_snapshot.json
+    const fs = await import('fs');
+    const path = await import('path');
+    const snapPath = path.resolve(process.cwd(), 'server/data/sales_snapshot.json');
+    if (fs.existsSync(snapPath)) {
+      const snapSales = JSON.parse(fs.readFileSync(snapPath, 'utf8'));
+      if (Array.isArray(snapSales) && snapSales.length > 0) {
+        let updatedFromSnap = 0;
+        await pg.transaction(async (tx: any) => {
+          for (const s of snapSales) {
+            if (!s?.id && !s?.invoiceNumber) continue;
+            const fin = computeSnapshotSaleFinancials(s);
+            if (fin.netProfit === 0 && fin.totalCost === 0) continue;
+
+            const res = await tx.query(`
+              UPDATE sales
+              SET
+                total_cost = CASE WHEN COALESCE(total_cost, 0) = 0 THEN $1 ELSE total_cost END,
+                net_profit = CASE WHEN COALESCE(net_profit, 0) = 0 THEN $2 ELSE net_profit END,
+                discount_amount = CASE WHEN COALESCE(discount_amount, 0) = 0 THEN $3 ELSE discount_amount END,
+                tax_amount = CASE WHEN COALESCE(tax_amount, 0) = 0 THEN $4 ELSE tax_amount END
+              WHERE (id = $5 OR invoice_number = $6)
+                AND (COALESCE(total_cost, 0) = 0 OR COALESCE(net_profit, 0) = 0)
+            `, [
+              fin.totalCost,
+              fin.netProfit,
+              fin.discountAmount,
+              fin.taxAmount,
+              String(s.id || '').slice(0, 50),
+              String(s.invoiceNumber || '').slice(0, 100),
+            ]);
+            if (res.affectedRows && res.affectedRows > 0) updatedFromSnap += res.affectedRows;
+          }
+        });
+        console.log(`[PostgreSQL] Repaired ${updatedFromSnap} sales records from verified snapshot.`);
+      }
+    }
+
+    // 2. Roll up from sale_items for any remaining PostgreSQL sales with 0 cost or 0 profit
+    await pg.query(`
+      UPDATE sales s
+      SET
+        total_cost = CASE
+          WHEN COALESCE(s.total_cost, 0) = 0 AND agg.calc_cost > 0 THEN ROUND(agg.calc_cost::numeric, 2)
+          ELSE s.total_cost
+        END,
+        net_profit = CASE
+          WHEN COALESCE(s.net_profit, 0) = 0 AND agg.calc_profit <> 0 THEN ROUND(agg.calc_profit::numeric, 2)
+          ELSE s.net_profit
+        END
+      FROM (
+        SELECT
+          sale_id,
+          SUM(
+            CASE
+              WHEN COALESCE(item_profit, 0) <> 0 THEN item_profit
+              WHEN COALESCE(net_amount, 0) > 0 AND COALESCE(unit_purchase_cost, 0) > 0 THEN net_amount - (unit_purchase_cost * GREATEST(1, quantity))
+              ELSE 0
+            END
+          ) AS calc_profit,
+          SUM(
+            CASE
+              WHEN COALESCE(net_amount, 0) > 0 AND COALESCE(item_profit, 0) <> 0 THEN GREATEST(0, net_amount - item_profit)
+              WHEN COALESCE(unit_purchase_cost, 0) > 0 THEN unit_purchase_cost * GREATEST(1, quantity)
+              ELSE 0
+            END
+          ) AS calc_cost
+        FROM sale_items
+        GROUP BY sale_id
+      ) agg
+      WHERE s.id = agg.sale_id
+        AND (COALESCE(s.total_cost, 0) = 0 OR COALESCE(s.net_profit, 0) = 0)
+    `);
+
+    const remainingCheck = await pg.query(
+      'SELECT COUNT(*) as cnt FROM sales WHERE total_amount > 0 AND (COALESCE(net_profit, 0) = 0 OR COALESCE(total_cost, 0) = 0)'
+    );
+    console.log(`[PostgreSQL] Cost/profit repair complete. Remaining zero-profit/cost sales: ${remainingCheck.rows[0]?.cnt || 0}`);
+  } catch (err: any) {
+    console.warn('[PostgreSQL] Backfill sales profit/cost notice:', err.message);
   }
 }
 

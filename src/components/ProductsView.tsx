@@ -829,6 +829,44 @@ export const ProductsView: React.FC = () => {
   }, [categories, products]);
 
   const filtered = products.filter((p) => {
+    // If user enters an explicit search query, prioritize global match across all products so category filters don't hide matches
+    const hasSearch = Boolean(searchQuery.trim());
+    const q = searchQuery.toLowerCase().trim();
+
+    if (hasSearch) {
+      const matchesName = (p.name || '').toLowerCase().includes(q);
+      const matchesGeneric = (p.genericName || '').toLowerCase().includes(q);
+      const matchesBrand = (p.brand || '').toLowerCase().includes(q);
+      const matchesBarcode = (p.barcode || '').toLowerCase().includes(q);
+      const matchesSku = (p.sku || '').toLowerCase().includes(q);
+      const matchesProductCode = (p.productCode || '').toLowerCase().includes(q);
+      const matchesCategory = (p.category || '').toLowerCase().includes(q);
+      const matchesBodyPart = (p.bodyPart || '').toLowerCase().includes(q);
+      const matchesComposition = (p.compositions || []).some((c: any) =>
+        `${c.ingredient || c.activeIngredient || ''} ${c.strength || ''}`.toLowerCase().includes(q)
+      );
+
+      const matchesQuery =
+        matchesName ||
+        matchesGeneric ||
+        matchesBrand ||
+        matchesBarcode ||
+        matchesSku ||
+        matchesProductCode ||
+        matchesCategory ||
+        matchesBodyPart ||
+        matchesComposition;
+
+      if (!matchesQuery) return false;
+
+      // If user selected a specific category, check if it matches that category; if not, still show if it matches query
+      if (selectedCategory !== 'All' && p.category !== selectedCategory) {
+        // Allow global match when searching so users never miss a medicine in another category
+        return true;
+      }
+      return true;
+    }
+
     const matchCat = selectedCategory === 'All' || p.category === selectedCategory;
     if (!matchCat) return false;
 
@@ -838,17 +876,7 @@ export const ProductsView: React.FC = () => {
       (p.category || '').toLowerCase().includes(selectedBodyPart.toLowerCase());
     if (!matchBody) return false;
 
-    if (!searchQuery.trim()) return true;
-    const q = searchQuery.toLowerCase();
-    return (
-      p.name.toLowerCase().includes(q) ||
-      p.brand.toLowerCase().includes(q) ||
-      (p.bodyPart && p.bodyPart.toLowerCase().includes(q)) ||
-      (p.category && p.category.toLowerCase().includes(q)) ||
-      p.barcode.includes(q) ||
-      p.sku.toLowerCase().includes(q) ||
-      p.compositions?.some((c) => `${c.ingredient} ${c.strength}`.toLowerCase().includes(q))
-    );
+    return true;
   });
 
   return (
@@ -1072,7 +1100,7 @@ export const ProductsView: React.FC = () => {
               const stock = getProductTotalStock(prod.id);
               const isLowStock = stock > 0 && stock <= prod.minStockBaseUnits;
               const isOutOfStock = stock <= 0;
-              const primaryUnit = prod.units[0];
+              const primaryUnit = (prod.units && prod.units[0]) || { name: prod.baseUnit || 'Unit', defaultSellingPrice: prod.sellingPrice || 10, defaultPurchasePrice: prod.purchasePrice || 8 };
 
               return (
                 <div
@@ -1185,7 +1213,7 @@ export const ProductsView: React.FC = () => {
                 const stock = getProductTotalStock(prod.id);
                 const isLowStock = stock > 0 && stock <= prod.minStockBaseUnits;
                 const isOutOfStock = stock <= 0;
-                const primaryUnit = prod.units[0];
+                const primaryUnit = (prod.units && prod.units[0]) || { name: prod.baseUnit || 'Unit', defaultSellingPrice: prod.sellingPrice || 10, defaultPurchasePrice: prod.purchasePrice || 8 };
 
                 return (
                   <div
@@ -2284,7 +2312,10 @@ export const ProductsView: React.FC = () => {
               <div className="divide-y divide-slate-100 max-h-80 overflow-y-auto">
                 {getAlternativeProducts(altModalProduct.id).map((alt) => {
                   const stock = getProductTotalStock(alt.id);
-                  const tab = alt.units.find((u) => u.name === 'Tablet') || alt.units[0];
+                  const safeUnits = (alt.units && alt.units.length > 0)
+                    ? alt.units
+                    : [{ id: 'u1', name: alt.baseUnit || 'Tablet', multiplierToBase: 1, defaultSellingPrice: alt.sellingPrice || 10 }];
+                  const tab = safeUnits.find((u) => u.name === 'Tablet') || safeUnits[0];
 
                   return (
                     <div key={alt.id} className="py-2.5 flex items-center justify-between text-xs">
@@ -2316,8 +2347,8 @@ export const ProductsView: React.FC = () => {
         const totalStock = getProductTotalStock(inspectingProduct.id);
         const alternatives = getAlternativeProducts(inspectingProduct.id);
         const batches = getProductBatches(inspectingProduct.id, true);
-        const sellPrice = inspectingProduct.sellingPrice || inspectingProduct.units[0]?.defaultSellingPrice || 0;
-        const buyPrice = inspectingProduct.purchasePrice || inspectingProduct.units[0]?.defaultPurchasePrice || 0;
+        const sellPrice = inspectingProduct.sellingPrice || inspectingProduct.units?.[0]?.defaultSellingPrice || 0;
+        const buyPrice = inspectingProduct.purchasePrice || inspectingProduct.units?.[0]?.defaultPurchasePrice || 0;
         const isLowStock = totalStock <= (inspectingProduct.minStockBaseUnits || 0);
 
         const formatExpMonthYear = (d: string) => {
@@ -2461,7 +2492,7 @@ export const ProductsView: React.FC = () => {
                   <div>
                     <span>Pack: </span>
                     <span className="text-slate-800 font-medium">
-                      {inspectingProduct.units[0]?.name || 'Standard'} ({inspectingProduct.units[0]?.multiplierToBase || 1} {inspectingProduct.baseUnit}s)
+                      {inspectingProduct.units?.[0]?.name || 'Standard'} ({inspectingProduct.units?.[0]?.multiplierToBase || 1} {inspectingProduct.baseUnit}s)
                     </span>
                   </div>
                   <div className="flex items-center gap-3">

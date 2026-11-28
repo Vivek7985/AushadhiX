@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Search,
   Bell,
@@ -13,10 +13,18 @@ import {
   X,
   PanelLeftClose,
   PanelLeftOpen,
+  CloudUpload,
+  CloudOff,
 } from 'lucide-react';
 import { usePharmacy } from '../context/PharmacyContext';
 import { Role } from '../types';
 import { UserGuideModal } from './UserGuideModal';
+import { PendingCloudSyncModal } from './PendingCloudSyncModal';
+import {
+  getPendingCloudSalesCount,
+  PENDING_CLOUD_SALES_EVENT,
+} from '../lib/syncQueue';
+import { isFirestoreQuotaExhausted } from '../lib/firebase';
 
 interface HeaderProps {
   onOpenQuickSale: () => void;
@@ -56,6 +64,24 @@ export const Header: React.FC<HeaderProps> = ({
   const [showNotifications, setShowNotifications] = useState(false);
   const [showQuickMenu, setShowQuickMenu] = useState(false);
   const [showUserGuide, setShowUserGuide] = useState(false);
+  const [showCloudQueueModal, setShowCloudQueueModal] = useState(false);
+  const [pendingCloudCount, setPendingCloudCount] = useState<number>(() => getPendingCloudSalesCount());
+  const [quotaExhausted, setQuotaExhausted] = useState<boolean>(() => isFirestoreQuotaExhausted());
+
+  useEffect(() => {
+    const syncState = () => {
+      setPendingCloudCount(getPendingCloudSalesCount());
+      setQuotaExhausted(isFirestoreQuotaExhausted());
+    };
+    window.addEventListener(PENDING_CLOUD_SALES_EVENT, syncState);
+    window.addEventListener('firestore-quota-status', syncState);
+    window.addEventListener('storage', syncState);
+    return () => {
+      window.removeEventListener(PENDING_CLOUD_SALES_EVENT, syncState);
+      window.removeEventListener('firestore-quota-status', syncState);
+      window.removeEventListener('storage', syncState);
+    };
+  }, []);
 
   // Global search filtering across Name, Brand, Composition, Barcode, SKU
   const searchResults = searchQuery.trim().length > 1
@@ -210,7 +236,7 @@ export const Header: React.FC<HeaderProps> = ({
                             {stock} {prod.baseUnit}s
                           </div>
                           <div className="text-[11px] text-slate-400">
-                            {prod.units[0]?.defaultSellingPrice || '—'}/{prod.units[0]?.name}
+                            {prod.units?.[0]?.defaultSellingPrice || '—'}/{prod.units?.[0]?.name || prod.baseUnit || 'Unit'}
                           </div>
                         </div>
                       </div>
@@ -222,8 +248,41 @@ export const Header: React.FC<HeaderProps> = ({
           )}
         </div>
 
-        {/* Right Actions: User Guide, Quick Add, Notifications, Role Switcher */}
+        {/* Right Actions: Pending Cloud Sync Queue, Quick Add, Notifications, Role Switcher */}
         <div className="flex items-center gap-2">
+          {/* Pending Firebase Cloud Sync Queue Trigger */}
+          {(pendingCloudCount > 0 || quotaExhausted) && (
+            <button
+              id="pending-cloud-sync-btn"
+              type="button"
+              onClick={() => setShowCloudQueueModal(true)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-bold border transition active:scale-95 cursor-pointer ${
+                pendingCloudCount > 0
+                  ? 'bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-300 shadow-2xs'
+                  : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
+              }`}
+              title={
+                pendingCloudCount > 0
+                  ? `${pendingCloudCount} bill(s) saved locally and waiting to push to Firebase`
+                  : 'Firebase daily limit reached — click to inspect or push offline bills'
+              }
+            >
+              {pendingCloudCount > 0 ? (
+                <CloudUpload className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+              ) : (
+                <CloudOff className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+              )}
+              <span className="hidden sm:inline">
+                {pendingCloudCount > 0 ? 'Push Bills' : 'Cloud Queue'}
+              </span>
+              {pendingCloudCount > 0 && (
+                <span className="px-1.5 py-0.2 rounded-full bg-amber-600 text-white text-[10px] font-extrabold leading-tight">
+                  {pendingCloudCount}
+                </span>
+              )}
+            </button>
+          )}
+
           {/* Quick Action Button */}
           <div className="relative">
             <button
@@ -370,6 +429,12 @@ export const Header: React.FC<HeaderProps> = ({
           setShowUserGuide(false);
           setActiveTab(tab);
         }}
+      />
+
+      {/* Pending Firebase Cloud Sync Queue Modal */}
+      <PendingCloudSyncModal
+        isOpen={showCloudQueueModal}
+        onClose={() => setShowCloudQueueModal(false)}
       />
     </header>
   );

@@ -10,6 +10,7 @@ import {
   Settings,
   LayoutDashboard,
   Users,
+  Wallet,
 } from 'lucide-react';
 import { PharmacyProvider, usePharmacy } from './context/PharmacyContext';
 import { Header } from './components/Header';
@@ -31,6 +32,7 @@ import { SuppliersView } from './components/SuppliersView';
 import { CustomersView } from './components/CustomersView';
 import { CategoriesView } from './components/CategoriesView';
 import { SupplierOrderListView } from './components/SupplierOrderListView';
+import { WholesalePurchasesView } from './components/WholesalePurchasesView';
 import { getNavigationGroups, NavParentGroup, NavChildItem } from './data/navigation';
 
 const VALID_TABS = new Set([
@@ -42,6 +44,7 @@ const VALID_TABS = new Set([
   'inventory',
   'low-stock',
   'expiry',
+  'wholesale-purchases',
   'purchases',
   'supplier-orders',
   'order-list',
@@ -64,6 +67,7 @@ const TAB_NAMES: Record<string, string> = {
   inventory: 'Inventory & Stock',
   'low-stock': 'Low Stock Alerts',
   expiry: 'Expiry Control',
+  'wholesale-purchases': 'Wholesale Purchases & Stock Value',
   purchases: 'Purchases & Goods Receipt',
   'supplier-orders': 'Supplier Orders',
   'order-list': 'Supplier Orders',
@@ -348,6 +352,7 @@ const MainApp: React.FC = () => {
           {activeTab === 'inventory' && <InventoryView initialFilter="All" />}
           {activeTab === 'low-stock' && <InventoryView initialFilter="LowStock" />}
           {activeTab === 'expiry' && <ExpiryView />}
+          {activeTab === 'wholesale-purchases' && <WholesalePurchasesView />}
           {activeTab === 'purchases' && <PurchasesView />}
           {(activeTab === 'supplier-orders' || activeTab === 'order-list') && (
             <SupplierOrderListView
@@ -362,7 +367,9 @@ const MainApp: React.FC = () => {
             <CustomersView onStartSale={() => setActiveTab('pos')} />
           )}
           {(activeTab === 'stock-ledger' || activeTab === 'ledger') && <StockLedgerView />}
-          {activeTab === 'reports' && <ReportsView />}
+          {activeTab === 'reports' && (
+            <ReportsView onNavigateToPOS={() => setActiveTab('pos')} />
+          )}
           {activeTab === 'gst' && <GSTView />}
           {activeTab === 'business-settings' && <BusinessSettingsView />}
           {activeTab === 'settings' && <SettingsView />}
@@ -524,6 +531,12 @@ const MainApp: React.FC = () => {
                   color: 'text-sky-600 bg-sky-50',
                 },
                 {
+                  id: 'wholesale-purchases',
+                  label: 'Wholesale Buys & Stock Value',
+                  icon: Wallet,
+                  color: 'text-emerald-700 bg-emerald-50',
+                },
+                {
                   id: 'purchases',
                   label: 'Purchases & PO',
                   icon: Truck,
@@ -631,10 +644,64 @@ const MainApp: React.FC = () => {
   );
 };
 
+class AppErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean; message: string }
+> {
+  state: { hasError: boolean; message: string } = { hasError: false, message: '' };
+  declare props: { children: React.ReactNode };
+  declare setState: (
+    next:
+      | { hasError: boolean; message: string }
+      | ((prev: { hasError: boolean; message: string }) => { hasError: boolean; message: string })
+  ) => void;
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, message: error?.message || 'Unexpected application error' };
+  }
+
+  componentDidCatch(error: Error, info: unknown) {
+    console.error('[AppErrorBoundary] Caught error:', error, info);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
+          <div className="max-w-md w-full bg-white rounded-2xl border border-slate-200 shadow-lg p-6 text-center space-y-4">
+            <h2 className="text-lg font-bold text-slate-900">Display Recovered Safely</h2>
+            <p className="text-xs text-slate-600">{this.state.message}</p>
+            <div className="flex items-center justify-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => this.setState({ hasError: false, message: '' })}
+                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
+              >
+                Continue Billing
+              </button>
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold cursor-pointer"
+              >
+                Reload Page
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export default function App() {
   return (
-    <PharmacyProvider>
-      <MainApp />
-    </PharmacyProvider>
+    <AppErrorBoundary>
+      <PharmacyProvider>
+        <MainApp />
+      </PharmacyProvider>
+    </AppErrorBoundary>
   );
 }
+

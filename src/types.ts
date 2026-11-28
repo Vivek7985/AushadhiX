@@ -217,6 +217,38 @@ export interface PurchaseOrder {
   paymentTerms?: string;
 }
 
+export interface WholesalePurchaseEntry {
+  id: string;
+  entryNumber: string; // e.g. "WP-2026-001"
+  supplierId?: string;
+  supplierName: string;
+  invoiceNumber?: string;
+  purchaseDate: string; // YYYY-MM-DD
+  purchaseAmount: number; // ₹ Cost of goods purchased
+  expectedSellingAmount: number; // ₹ Estimated selling value of purchased goods
+  expectedProfit: number; // expectedSellingAmount - purchaseAmount
+  expectedMarginPercent: number; // Margin % on selling value or markup
+  paymentMethod: 'Cash' | 'UPI' | 'Bank' | 'Credit' | 'Mixed';
+  paymentStatus: 'Paid' | 'Partial' | 'Credit';
+  amountPaid: number;
+  stockedInItemsCount?: number;
+  stockedInValue?: number;
+  category?: string;
+  notes?: string;
+  createdBy?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface StockValueConfig {
+  openingStockCost: number;
+  openingStockSelling: number;
+  openingStockDate: string; // YYYY-MM-DD
+  defaultMarginPercent: number; // Default selling profit % (e.g. 22)
+  useCustomOpening: boolean;
+  updatedAt: string;
+}
+
 export interface Supplier {
   id: string;
   name: string;
@@ -255,24 +287,34 @@ export interface SaleItem {
   brand: string;
   batchId: string;
   batchNumber: string;
-  expiryDate: string;
-  unitId: string;
+  expiryDate?: string;
+  unitId?: string;
   unitName: string;
+  packagingUnit?: string;
+  conversionFactor?: number;
   multiplierToBase: number;
+  quantity?: number;
   quantityInUnit: number;
+  baseQuantity?: number;
   totalBaseQuantity: number; // quantityInUnit * multiplierToBase
-  costPerBaseUnit: number;
+  costPerBaseUnit?: number;
+  unitPurchaseCost?: number;
+  unitMrp?: number;
+  unitSellingPrice?: number;
   sellingPricePerUnit: number;
-  sellingPricePerBaseUnit: number;
+  sellingPricePerBaseUnit?: number;
   discountType?: DiscountType; // 'percentage' | 'fixed'
   discountValue?: number; // % value (e.g. 10) or ₹ value (e.g. 25)
   discountPercent?: number;
   discountAmount?: number;
-  taxPercent: number;
+  taxPercent?: number;
   taxAmount?: number;
   grossAmount: number;
   netAmount: number;
+  totalAmount?: number;
   totalCost: number; // totalBaseQuantity * costPerBaseUnit
+  profit?: number;
+  itemProfit?: number;
   profitAmount: number; // netAmount - totalCost
   profitPercent: number; // Standard Accounting Margin (% of Sale): (profitAmount / netAmount) * 100
 }
@@ -281,6 +323,7 @@ export interface Sale {
   id: string;
   invoiceNumber: string; // e.g. "INV-2026-1042"
   dateTime: string;
+  branchId?: string;
   customerId?: string;
   customerName: string;
   customerPhone?: string;
@@ -290,21 +333,28 @@ export interface Sale {
   discountType?: DiscountType;
   discountValue?: number;
   discountAmount: number;
+  discountTotal?: number;
   taxAmount: number;
+  taxTotal?: number;
   grandTotal: number;
+  totalAmount?: number;
   totalCost: number;
   totalProfit: number;
-  profitMarginPercent: number;
+  netProfit?: number;
+  profitMarginPercent?: number;
   paymentMethod: PaymentMethod;
   amountPaid: number;
-  changeGiven: number;
+  changeGiven?: number;
+  changeReturned?: number;
   dueAmount?: number;
-  cashierName: string;
+  cashierName?: string;
+  status?: string;
   notes?: string;
   isEdited?: boolean;
   editedAt?: string;
   editReason?: string;
   originalGrandTotal?: number;
+  createdAt?: string;
 }
 
 export interface PriceHistoryEntry {

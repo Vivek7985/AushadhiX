@@ -38,6 +38,9 @@ import {
   RotateCcw,
   FilePlus,
   FileText,
+  Printer,
+  Receipt,
+  Calculator,
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { usePharmacy } from '../context/PharmacyContext';
@@ -46,6 +49,7 @@ import { ReceiptModal } from './ReceiptModal';
 import { BarcodeScannerModal } from './BarcodeScannerModal';
 import { HorizontalSlidingChips } from './HorizontalSlidingChips';
 import { POSQuickAddProductModal } from './POSQuickAddProductModal';
+import { QuickSummarySalePanel } from './QuickSummarySalePanel';
 import { getProductSingleTabletPricing } from '../utils/unitPricing';
 
 export interface POSDraftBill {
@@ -90,6 +94,7 @@ export const POSView: React.FC = () => {
     customers,
     settings,
     suppliers,
+    sales,
     getProductTotalStock,
     getProductBatches,
     getFefoBatch,
@@ -135,6 +140,9 @@ export const POSView: React.FC = () => {
   const [showDoctorInput, setShowDoctorInput] = useState(false);
   const [showProfitDetails, setShowProfitDetails] = useState(false);
 
+  // POS Billing mode: 'standard' = medicine catalog & cart, 'quick' = value & profit only (no product selection)
+  const [posMode, setPosMode] = useState<'standard' | 'quick'>('standard');
+
   // Mobile & layout view mode: 'catalog' shows medicines list, 'bill' shows current cart & payment
   const [mobileTab, setMobileTab] = useState<'catalog' | 'bill'>('catalog');
 
@@ -154,10 +162,23 @@ export const POSView: React.FC = () => {
   const [activeDraftId, setActiveDraftId] = useState<string | null>(null);
   const [draftNotification, setDraftNotification] = useState<string | null>(null);
 
-  // Sync draft bills to localStorage
+  // Sync draft bills to localStorage cleanly (strip bulky image arrays to prevent 5MB quota exhaustion)
   useEffect(() => {
     try {
-      localStorage.setItem('aushadhix_pos_drafts', JSON.stringify(draftBills));
+      const compactDrafts = draftBills.map((d) => ({
+        ...d,
+        cart: (d.cart || []).map((it) => ({
+          ...it,
+          product: it.product
+            ? {
+                ...it.product,
+                images: [],
+                image: it.product.image && it.product.image.startsWith('data:') ? '' : it.product.image,
+              }
+            : it.product,
+        })),
+      }));
+      localStorage.setItem('aushadhix_pos_drafts', JSON.stringify(compactDrafts));
     } catch (e) {
       console.warn('[POSView] Error persisting drafts:', e);
     }
@@ -199,15 +220,88 @@ export const POSView: React.FC = () => {
   const [previewImagesProduct, setPreviewImagesProduct] = useState<Product | null>(null);
   const [activePreviewIndex, setActivePreviewIndex] = useState(0);
 
-  const todayStr = useMemo(() => {
-    const d = new Date();
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  // Recent & Saved Bills Modal State
+  const [showRecentBillsModal, setShowRecentBillsModal] = useState<boolean>(false);
+  const [recentBillsTab, setRecentBillsTab] = useState<'last2days' | 'yesterday' | 'drafts' | 'today' | 'all'>('last2days');
+  const [recentBillsSearch, setRecentBillsSearch] = useState<string>('');
+
+  const { localTodayStr, utcTodayStr, localYesterdayStr, utcYesterdayStr, dayBeforeYesterdayStr } = useMemo(() => {
+    const now = new Date();
+    const yest = new Date(now);
+    yest.setDate(yest.getDate() - 1);
+    const day2 = new Date(now);
+    day2.setDate(day2.getDate() - 2);
+    const fmt = (d: Date) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    return {
+      localTodayStr: fmt(now),
+      utcTodayStr: now.toISOString().slice(0, 10),
+      localYesterdayStr: fmt(yest),
+      utcYesterdayStr: new Date(Date.now() - 86400000).toISOString().slice(0, 10),
+      dayBeforeYesterdayStr: fmt(day2),
+    };
   }, []);
-  const yesterdayStr = useMemo(() => {
-    const d = new Date();
-    d.setDate(d.getDate() - 1);
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-  }, []);
+
+  const todayStr = localTodayStr;
+  const yesterdayStr = localYesterdayStr;
+  const effectiveSaleDate = /^\d{4}-\d{2}-\d{2}$/.test(saleDate) ? saleDate : todayStr;
+  const formatSaleDateLabel = (dateStr: string, opts: Intl.DateTimeFormatOptions) => {
+    const valid = /^\d{4}-\d{2}-\d{2}$/.test(dateStr) ? dateStr : todayStr;
+    const d = new Date(`${valid}T12:00:00`);
+    return isNaN(d.getTime()) ? valid : d.toLocaleDateString([], opts);
+  };
+
+  // Completed sales from Last 2 Days (Today & Yesterday or within past 48h / >= dayBeforeYesterdayStr)
+  const last2DaysCompletedSales = useMemo(() => {
+    return sales.filter((s) => {
+      const d = (s.dateTime || s.createdAt || '').slice(0, 10);
+      return (
+        d === localTodayStr ||
+        d === utcTodayStr ||
+        d === localYesterdayStr ||
+        d === utcYesterdayStr ||
+        d >= dayBeforeYesterdayStr
+      );
+    });
+  }, [sales, localTodayStr, utcTodayStr, localYesterdayStr, utcYesterdayStr, dayBeforeYesterdayStr]);
+
+  // Completed sales from Today
+  const todayCompletedSales = useMemo(() => {
+    return sales.filter((s) => {
+      const d = (s.dateTime || s.createdAt || '').slice(0, 10);
+      return d === localTodayStr || d === utcTodayStr;
+    });
+  }, [sales, localTodayStr, utcTodayStr]);
+
+  // Completed sales from Yesterday (both local and UTC calendar date checks)
+  const yesterdayCompletedSales = useMemo(() => {
+    return sales.filter((s) => {
+      const d = (s.dateTime || s.createdAt || '').slice(0, 10);
+      return d === localYesterdayStr || d === utcYesterdayStr;
+    });
+  }, [sales, localYesterdayStr, utcYesterdayStr]);
+
+  // Find the latest recorded past date with sales prior to today (e.g. 2026-10-24)
+  const latestPastDateInfo = useMemo(() => {
+    const pastSales = sales.filter((s) => {
+      const d = (s.dateTime || s.createdAt || '').slice(0, 10);
+      return d !== localTodayStr && d !== utcTodayStr;
+    });
+    if (pastSales.length === 0) return { dateStr: null, formatted: null, sales: [] };
+    const latestDateStr = pastSales[0]?.dateTime?.slice(0, 10) || null;
+    const matchingSales = latestDateStr ? pastSales.filter((s) => (s.dateTime || s.createdAt || '').slice(0, 10) === latestDateStr) : [];
+    let formatted = latestDateStr;
+    try {
+      if (latestDateStr) {
+        formatted = new Date(latestDateStr).toLocaleDateString('en-IN', {
+          day: 'numeric',
+          month: 'short',
+          year: 'numeric',
+        });
+      }
+    } catch {}
+    return { dateStr: latestDateStr, formatted, sales: matchingSales };
+  }, [sales, localTodayStr, utcTodayStr]);
 
   // Categories list extracted dynamically from active products
   const categories = useMemo(() => {
@@ -220,29 +314,42 @@ export const POSView: React.FC = () => {
     return Array.from(cats);
   }, [products]);
 
-  // Filtered products - ensures all active medicines appear immediately in POS
+  // Filtered products - ensures all active medicines appear immediately in POS with generic search & null safety
   const filteredProducts = useMemo(() => {
     return products.filter((p) => {
       // Treat undefined isActive as true to avoid disappearing products
       if (p.isActive === false) return false;
 
+      const hasSearch = Boolean(searchQuery.trim());
+      if (hasSearch) {
+        const q = searchQuery.toLowerCase().trim();
+        const matchesName = (p.name || '').toLowerCase().includes(q);
+        const matchesGeneric = (p.genericName || '').toLowerCase().includes(q);
+        const matchesBrand = (p.brand || '').toLowerCase().includes(q);
+        const matchesBarcode = (p.barcode || '').toLowerCase().includes(q);
+        const matchesSku = (p.sku || '').toLowerCase().includes(q);
+        const matchesProductCode = (p.productCode || '').toLowerCase().includes(q);
+        const matchesCategory = (p.category || '').toLowerCase().includes(q);
+        const matchesComposition = (p.compositions || []).some((c: any) =>
+          `${c.ingredient || c.activeIngredient || ''} ${c.strength || ''}`.toLowerCase().includes(q)
+        );
+
+        // Global search: when pharmacist is actively searching, match across all categories
+        return (
+          matchesName ||
+          matchesGeneric ||
+          matchesBrand ||
+          matchesBarcode ||
+          matchesSku ||
+          matchesProductCode ||
+          matchesCategory ||
+          matchesComposition
+        );
+      }
+
       const prodCategory = (p.category || 'Medicines').trim().toLowerCase();
       const selCategory = selectedCategory.trim().toLowerCase();
-      const matchesCategory = selCategory === 'all' || prodCategory === selCategory;
-      if (!matchesCategory) return false;
-
-      if (!searchQuery.trim()) return true;
-      const q = searchQuery.toLowerCase().trim();
-      const matchesName = p.name?.toLowerCase().includes(q);
-      const matchesBrand = p.brand?.toLowerCase().includes(q);
-      const matchesBarcode = p.barcode?.toLowerCase().includes(q);
-      const matchesSku = p.sku?.toLowerCase().includes(q);
-      const matchesProductCode = p.productCode?.toLowerCase().includes(q);
-      const matchesComposition = p.compositions?.some((c) =>
-        `${c.ingredient} ${c.strength}`.toLowerCase().includes(q)
-      );
-
-      return matchesName || matchesBrand || matchesBarcode || matchesSku || matchesProductCode || matchesComposition;
+      return selCategory === 'all' || prodCategory === selCategory;
     });
   }, [products, selectedCategory, searchQuery]);
 
@@ -294,11 +401,25 @@ export const POSView: React.FC = () => {
     }
 
     // If product has no batch at all in system, automatically initialize an opening stock batch so user is NEVER blocked from selling
+    const safeUnits = (product.units && product.units.length > 0)
+      ? product.units
+      : [
+          {
+            id: `UNIT-${product.id}-base`,
+            name: product.baseUnit || 'Tablet',
+            shortCode: (product.baseUnit || 'TAB').slice(0, 4).toUpperCase(),
+            multiplierToBase: 1,
+            isBaseUnit: true,
+            defaultSellingPrice: product.sellingPrice || 10,
+          },
+        ];
+
+    // If product has no batch at all in system, automatically initialize an opening stock batch so user is NEVER blocked from selling
     if (!chosenBatch) {
-      const primaryUnit = product.units.find((u) => u.isBaseUnit) || product.units[0];
+      const primaryUnit = safeUnits.find((u) => u.isBaseUnit) || safeUnits[0];
       const mult = primaryUnit?.multiplierToBase || 1;
-      const purchaseCost = product.purchasePrice || 80;
-      const selling = product.sellingPrice || primaryUnit?.defaultSellingPrice || 100;
+      const purchaseCost = product.purchasePrice || (product.sellingPrice ? product.sellingPrice * 0.75 : 8);
+      const selling = product.sellingPrice || primaryUnit?.defaultSellingPrice || 10;
 
       chosenBatch = addBatch({
         productId: product.id,
@@ -325,15 +446,13 @@ export const POSView: React.FC = () => {
 
     // Default unit: if override provided, use it; otherwise prefer packaging unit (Strip/Pack/Bottle) or first unit
     const defaultUnit = overrideUnitId
-      ? product.units.find((u) => u.id === overrideUnitId) || product.units[0]
-      : product.units.find((u) => u.name === 'Strip') || product.units.find((u) => (u.multiplierToBase || 1) > 1) || product.units[0];
+      ? safeUnits.find((u) => u.id === overrideUnitId) || safeUnits[0]
+      : safeUnits.find((u) => u.name === 'Strip') || safeUnits.find((u) => (u.multiplierToBase || 1) > 1) || safeUnits[0];
 
     // Check if item with this product & batch already in cart
     const existingIndex = cart.findIndex(
       (it) => it.product.id === product.id && it.selectedBatchId === chosenBatch!.id && it.selectedUnitId === defaultUnit.id
     );
-
-    const resultingQty = existingIndex >= 0 ? cart[existingIndex].quantityInUnit + 1 : 1;
 
     if (existingIndex >= 0) {
       setCart((prev) =>
@@ -353,14 +472,28 @@ export const POSView: React.FC = () => {
         },
       ]);
     }
+
+    setDraftNotification(`Added ${product.name} to bill (${defaultUnit.name})`);
   };
 
   // Quick inward stock helper for products with zero initial stock
   const handleQuickInward = (product: Product) => {
-    const primaryUnit = product.units[0];
+    const safeUnits = (product.units && product.units.length > 0)
+      ? product.units
+      : [
+          {
+            id: `UNIT-${product.id}-base`,
+            name: product.baseUnit || 'Tablet',
+            shortCode: (product.baseUnit || 'TAB').slice(0, 4).toUpperCase(),
+            multiplierToBase: 1,
+            isBaseUnit: true,
+            defaultSellingPrice: product.sellingPrice || 10,
+          },
+        ];
+    const primaryUnit = safeUnits[0];
     const mult = primaryUnit?.multiplierToBase || 1;
-    const purchaseCost = product.purchasePrice || 80;
-    const selling = product.sellingPrice || primaryUnit?.defaultSellingPrice || 100;
+    const purchaseCost = product.purchasePrice || (product.sellingPrice ? product.sellingPrice * 0.75 : 8);
+    const selling = product.sellingPrice || primaryUnit?.defaultSellingPrice || 10;
 
     const newBatch = addBatch({
       productId: product.id,
@@ -418,29 +551,32 @@ export const POSView: React.FC = () => {
     let totalItemDiscount = 0;
 
     const itemsCalculated = cart.map((item) => {
-      const unit = item.product.units.find((u) => u.id === item.selectedUnitId) || item.product.units[0];
-      const multiplier = unit.multiplierToBase || 1;
+      const safeUnits = (item.product.units && item.product.units.length > 0)
+        ? item.product.units
+        : [{ id: item.selectedUnitId || 'U-01', name: item.product.baseUnit || 'Tablet', multiplierToBase: 1, defaultSellingPrice: item.product.sellingPrice || 10 }];
+      const unit = safeUnits.find((u) => u.id === item.selectedUnitId) || safeUnits[0];
+      const multiplier = unit?.multiplierToBase || 1;
       let totalBaseQuantity = item.quantityInUnit * multiplier;
 
       const batch = batches.find((b) => b.id === item.selectedBatchId);
       const unitPrice = item.customSellingPricePerUnit !== undefined
         ? item.customSellingPricePerUnit
-        : unit.defaultSellingPrice !== undefined
+        : (unit?.defaultSellingPrice !== undefined && unit.defaultSellingPrice > 0)
         ? unit.defaultSellingPrice
-        : (batch?.sellingPricePerBaseUnit || 1) * multiplier;
+        : ((batch?.sellingPricePerBaseUnit || item.product.sellingPrice || 10) * multiplier);
 
       // Add secondary unit if mixed quantity (e.g. + loose tablets)
       let secondaryBaseQty = 0;
       let secondaryRevenue = 0;
       if (item.secondaryUnitId && item.secondaryQuantity && item.secondaryQuantity > 0) {
-        const secUnit = item.product.units.find((u) => u.id === item.secondaryUnitId) || item.product.units.find((u) => u.isBaseUnit) || item.product.units[0];
-        const secMultiplier = secUnit.multiplierToBase || 1;
+        const secUnit = safeUnits.find((u) => u.id === item.secondaryUnitId) || safeUnits.find((u) => u.isBaseUnit) || safeUnits[0];
+        const secMultiplier = secUnit?.multiplierToBase || 1;
         secondaryBaseQty = item.secondaryQuantity * secMultiplier;
         totalBaseQuantity += secondaryBaseQty;
 
-        const secPrice = secUnit.defaultSellingPrice !== undefined && secUnit.defaultSellingPrice > 0
+        const secPrice = (secUnit?.defaultSellingPrice !== undefined && secUnit.defaultSellingPrice > 0)
           ? secUnit.defaultSellingPrice
-          : Number(((unitPrice / multiplier) * secMultiplier).toFixed(2));
+          : Number(((unitPrice / (multiplier || 1)) * secMultiplier).toFixed(2));
         secondaryRevenue = item.secondaryQuantity * secPrice;
       }
 
@@ -529,8 +665,11 @@ export const POSView: React.FC = () => {
     unitId: string
   ) => {
     setPosError(null);
-    const chosenUnit = newProduct.units.find((u) => u.id === unitId) || newProduct.units[0];
-    const unitPrice = chosenUnit.defaultSellingPrice !== undefined
+    const safeUnits = (newProduct.units && newProduct.units.length > 0)
+      ? newProduct.units
+      : [{ id: unitId || 'u1', name: newProduct.baseUnit || 'Unit', multiplierToBase: 1, isBaseUnit: true, defaultSellingPrice: newProduct.sellingPrice || 100 }];
+    const chosenUnit = safeUnits.find((u) => u.id === unitId) || safeUnits[0];
+    const unitPrice = chosenUnit?.defaultSellingPrice !== undefined
       ? chosenUnit.defaultSellingPrice
       : (newProduct.sellingPrice || 100);
 
@@ -736,6 +875,40 @@ export const POSView: React.FC = () => {
     setDraftNotification('Draft removed.');
   };
 
+  // Re-load a completed sale into the active cart for easy re-billing or re-ordering
+  const handleLoadSaleToCart = (saleToLoad: Sale) => {
+    const newCartItems: CartItem[] = [];
+    saleToLoad.items.forEach((item) => {
+      const prod = products.find((p) => p.id === item.productId) || products.find((p) => p.name === item.productName);
+      if (prod) {
+        const safeUnits = (prod.units && prod.units.length > 0)
+          ? prod.units
+          : [{ id: item.unitId || 'u1', name: prod.baseUnit || 'Unit', multiplierToBase: 1, isBaseUnit: true, defaultSellingPrice: prod.sellingPrice || 10 }];
+        const unit = safeUnits.find((u) => u.id === item.unitId) || safeUnits[0];
+        const batch = batches.find((b) => b.id === item.batchId) || getFefoBatch(prod.id) || batches[0];
+        newCartItems.push({
+          product: prod,
+          selectedUnitId: unit?.id || item.unitId || 'u1',
+          quantityInUnit: item.quantityInUnit || (item as any).quantity || 1,
+          selectedBatchId: batch ? batch.id : item.batchId,
+          customSellingPricePerUnit: item.sellingPricePerUnit || (item as any).unitSellingPrice,
+        });
+      }
+    });
+
+    if (newCartItems.length > 0) {
+      setCart(newCartItems);
+      setCustomerName(saleToLoad.customerName || 'Walk-in Customer');
+      setCustomerPhone(saleToLoad.customerPhone || '');
+      setDoctorName(saleToLoad.doctorName || '');
+      setShowRecentBillsModal(false);
+      setMobileTab('bill');
+      setDraftNotification(`Loaded ${newCartItems.length} items from ${saleToLoad.invoiceNumber} into active bill.`);
+    } else {
+      setPosError('Could not restore items from this invoice (products may have been archived).');
+    }
+  };
+
   // Checkout submission
   const handleCheckout = () => {
     setPosError(null);
@@ -744,22 +917,26 @@ export const POSView: React.FC = () => {
       return;
     }
 
-    // Validate each cart item
+    // Ensure each cart item has a valid batch assignment
     for (const item of cartSummary.items) {
       if (!item.batch) {
-        setPosError(`Missing batch assignment for ${item.product.name}`);
-        return;
+        const found = batches.find((b) => b.productId === item.product.id && b.availableBaseQuantity > 0) ||
+                      batches.find((b) => b.productId === item.product.id);
+        if (found) {
+          item.selectedBatchId = found.id;
+          (item as any).batch = found;
+        }
       }
 
-      if (item.batch.expiryDate < todayStr && !settings.allowExpiredSale) {
-        setPosError(`Batch ${item.batch.batchNumber} of ${item.product.name} is EXPIRED. Remove or select alternative batch.`);
-        return;
-      }
-
-      if (item.batch.availableBaseQuantity < item.totalBaseQuantity) {
-        const needed = item.totalBaseQuantity - item.batch.availableBaseQuantity + 50;
-        adjustStock(item.product.id, item.batch.id, needed, 'StockAdjustment', `Auto replenishment for POS bill (${item.product.name})`);
-        item.batch.availableBaseQuantity += needed;
+      // If batch is expired, auto-switch to an unexpired batch if available
+      if (item.batch && item.batch.expiryDate < todayStr && !settings.allowExpiredSale) {
+        const unexpiredAlt = batches.find(
+          (b) => b.productId === item.product.id && b.expiryDate >= todayStr && b.availableBaseQuantity >= item.totalBaseQuantity
+        );
+        if (unexpiredAlt) {
+          item.selectedBatchId = unexpiredAlt.id;
+          (item as any).batch = unexpiredAlt;
+        }
       }
     }
 
@@ -779,7 +956,7 @@ export const POSView: React.FC = () => {
       if (it.quantityInUnit > 0) {
         itemsToProcess.push({
           productId: it.product.id,
-          batchId: it.selectedBatchId,
+          batchId: it.selectedBatchId || it.batch?.id || '',
           unitId: it.selectedUnitId,
           quantityInUnit: it.quantityInUnit,
           customSellingPricePerUnit: it.unitPrice,
@@ -791,18 +968,21 @@ export const POSView: React.FC = () => {
 
       // 2. Loose tablets/capsules sold separately from the strip
       if (it.secondaryUnitId && it.secondaryQuantity && it.secondaryQuantity > 0) {
-        const secUnit = it.product.units.find((u) => u.id === it.secondaryUnitId) || it.product.units.find((u) => u.isBaseUnit) || it.product.units[0];
-        const secMultiplier = secUnit.multiplierToBase || 1;
+        const safeUnits = (it.product.units && it.product.units.length > 0)
+          ? it.product.units
+          : [{ id: it.secondaryUnitId || 'u1', name: it.product.baseUnit || 'Tablet', multiplierToBase: 1, isBaseUnit: true, defaultSellingPrice: 10 }];
+        const secUnit = safeUnits.find((u) => u.id === it.secondaryUnitId) || safeUnits.find((u) => u.isBaseUnit) || safeUnits[0];
+        const secMultiplier = secUnit?.multiplierToBase || 1;
         const single = getProductSingleTabletPricing(it.product, batches.find((b) => b.id === it.selectedBatchId));
         const secPrice = single.isStripOrPack && single.singleSellingPrice > 0
           ? single.singleSellingPrice
-          : secUnit.defaultSellingPrice !== undefined && secUnit.defaultSellingPrice > 0
+          : (secUnit?.defaultSellingPrice !== undefined && secUnit.defaultSellingPrice > 0)
           ? secUnit.defaultSellingPrice
-          : Number(((it.unitPrice / it.multiplier) * secMultiplier).toFixed(2));
+          : Number(((it.unitPrice / (it.multiplier || 1)) * secMultiplier).toFixed(2));
 
         itemsToProcess.push({
           productId: it.product.id,
-          batchId: it.selectedBatchId,
+          batchId: it.selectedBatchId || it.batch?.id || '',
           unitId: it.secondaryUnitId,
           quantityInUnit: it.secondaryQuantity,
           customSellingPricePerUnit: secPrice,
@@ -818,23 +998,33 @@ export const POSView: React.FC = () => {
       return;
     }
 
-    const numericAmountReceived = amountReceived === ''
+    let numericAmountReceived = amountReceived === ''
       ? (paymentMethod === 'Credit' ? 0 : cartSummary.grandTotal)
       : Number(amountReceived);
 
-    if (Math.round((numericAmountReceived || 0) * 100) < Math.round((cartSummary.grandTotal || 0) * 100) && paymentMethod !== 'Credit') {
-      setPosError(`Amount received (₹${Number(numericAmountReceived || 0).toFixed(2)}) is less than grand total (₹${Number(cartSummary.grandTotal || 0).toFixed(2)})! For partial or credit bills, choose payment method 'Credit'.`);
-      return;
+    if (isNaN(numericAmountReceived) || numericAmountReceived < 0) {
+      numericAmountReceived = paymentMethod === 'Credit' ? 0 : cartSummary.grandTotal;
+    }
+
+    // Digital payments always cover full bill total
+    if (['UPI', 'Card', 'Net Banking', 'Cheque'].includes(paymentMethod)) {
+      numericAmountReceived = cartSummary.grandTotal;
+    }
+
+    // Cash with 0 or blank defaults to full bill total
+    if (paymentMethod === 'Cash' && (!amountReceived || Number(amountReceived) === 0)) {
+      numericAmountReceived = cartSummary.grandTotal;
     }
 
     try {
       const buildSaleDateTime = () => {
-        if (!saleDate || saleDate === todayStr) {
+        if (!effectiveSaleDate || effectiveSaleDate === todayStr) {
           return new Date().toISOString();
         }
         const now = new Date();
         const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
-        return new Date(`${saleDate}T${timeStr}`).toISOString();
+        const parsed = new Date(`${effectiveSaleDate}T${timeStr}`);
+        return isNaN(parsed.getTime()) ? new Date().toISOString() : parsed.toISOString();
       };
 
       const sale = processSale({
@@ -865,11 +1055,13 @@ export const POSView: React.FC = () => {
       }
 
       setCompletedSale(sale);
+      setDraftNotification(`✓ Invoice #${sale.invoiceNumber} saved successfully to system and database!`);
       setCart([]);
       setBillDiscountValue('0');
       setAmountReceived('');
       setNotes('');
     } catch (err: any) {
+      console.error('[handleCheckout] error:', err);
       setPosError(err.message || 'Error processing sale');
     }
   };
@@ -911,6 +1103,24 @@ export const POSView: React.FC = () => {
 
           {/* Quick Header Actions */}
           <div className="flex items-center gap-1.5 shrink-0">
+            {/* Recent & Saved Bills Inspector (Yesterday's, Today's, & Drafts) */}
+            <button
+              type="button"
+              onClick={() => {
+                setRecentBillsTab(yesterdayCompletedSales.length > 0 ? 'yesterday' : (draftBills.length > 0 ? 'drafts' : 'all'));
+                setShowRecentBillsModal(true);
+              }}
+              className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 text-xs font-bold transition cursor-pointer shadow-2xs"
+              title="View yesterday's saved bills, today's bills, and draft bills"
+            >
+              <Clock className="w-3.5 h-3.5 text-emerald-600" />
+              <span className="hidden sm:inline">Recent Bills</span>
+              <span className="sm:hidden font-semibold">Bills</span>
+              {(draftBills.length > 0 || yesterdayCompletedSales.length > 0) && (
+                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+              )}
+            </button>
+
             {/* Drafts count trigger */}
             {draftBills.length > 0 && (
               <button
@@ -957,66 +1167,105 @@ export const POSView: React.FC = () => {
               <input
                 type="date"
                 id="pos-top-sale-date-input"
-                value={saleDate}
+                value={effectiveSaleDate}
                 max={todayStr}
-                onChange={(e) => setSaleDate(e.target.value)}
+                onChange={(e) => setSaleDate(e.target.value || todayStr)}
                 className="absolute inset-0 opacity-0 w-full h-full cursor-pointer z-10"
                 title="Change billing date"
               />
               <div
                 className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-semibold border cursor-pointer ${
-                  saleDate === todayStr
+                  effectiveSaleDate === todayStr
                     ? 'bg-slate-50 text-slate-700 border-slate-200'
                     : 'bg-amber-50 text-amber-900 border-amber-300'
                 }`}
               >
                 <Calendar className="w-3.5 h-3.5 text-slate-500" />
                 <span className="text-[11px] font-medium hidden md:inline">
-                  {saleDate === todayStr ? 'Today' : saleDate}
+                  {effectiveSaleDate === todayStr ? 'Today' : effectiveSaleDate}
                 </span>
               </div>
             </div>
           </div>
         </div>
 
-        {/* Mobile Native Segmented View Switcher */}
-        <div className="mt-2.5 lg:hidden flex p-1 bg-slate-100/90 rounded-2xl border border-slate-200/90 gap-1 text-xs">
-          <button
-            type="button"
-            onClick={() => setMobileTab('catalog')}
-            className={`flex-1 py-2 px-3 rounded-xl font-bold flex items-center justify-center gap-2 transition cursor-pointer ${
-              mobileTab === 'catalog'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Pill className="w-3.5 h-3.5 text-emerald-600" />
-            <span>Medicines</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setMobileTab('bill')}
-            className={`flex-1 py-2 px-3 rounded-xl font-bold flex items-center justify-center gap-2 transition cursor-pointer ${
-              mobileTab === 'bill'
-                ? 'bg-white text-emerald-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <ShoppingCart className="w-3.5 h-3.5 text-emerald-600" />
-            <span>Current Bill</span>
-            {cart.length > 0 && (
-              <span className="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-emerald-600 text-white tabular-nums">
-                {cart.length}
-              </span>
-            )}
-            {cart.length > 0 && (
-              <span className="text-[11px] font-semibold text-emerald-700 tabular-nums hidden sm:inline">
-                · ₹{Number(cartSummary.grandTotal || 0).toFixed(0)}
-              </span>
-            )}
-          </button>
+        {/* POS Mode Switcher: Product Billing vs Quick Value & Profit Entry */}
+        <div className="mt-2.5 flex items-center justify-between gap-2 flex-wrap">
+          <div className="inline-flex p-1 bg-slate-100/90 rounded-2xl border border-slate-200/90 gap-1 text-xs w-full sm:w-auto">
+            <button
+              id="pos-mode-standard-btn"
+              type="button"
+              onClick={() => setPosMode('standard')}
+              className={`flex-1 sm:flex-none py-1.5 px-3 rounded-xl font-bold flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                posMode === 'standard'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <ShoppingCart className="w-3.5 h-3.5 text-emerald-600" />
+              <span>Product Billing</span>
+            </button>
+            <button
+              id="pos-mode-quick-btn"
+              type="button"
+              onClick={() => setPosMode('quick')}
+              className={`flex-1 sm:flex-none py-1.5 px-3 rounded-xl font-bold flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                posMode === 'quick'
+                  ? 'bg-emerald-600 text-white shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Calculator className={`w-3.5 h-3.5 ${posMode === 'quick' ? 'text-white' : 'text-emerald-600'}`} />
+              <span>Quick Value & Profit</span>
+            </button>
+          </div>
+          {posMode === 'quick' && (
+            <span className="text-[11px] font-medium text-emerald-700 hidden sm:inline">
+              No product selection needed — enter Selling Value & Profit directly
+            </span>
+          )}
         </div>
+
+        {/* Mobile Native Segmented View Switcher (Standard Product Billing only) */}
+        {posMode === 'standard' && (
+          <div className="mt-2.5 lg:hidden flex p-1 bg-slate-100/90 rounded-2xl border border-slate-200/90 gap-1 text-xs">
+            <button
+              type="button"
+              onClick={() => setMobileTab('catalog')}
+              className={`flex-1 py-2 px-3 rounded-xl font-bold flex items-center justify-center gap-2 transition cursor-pointer ${
+                mobileTab === 'catalog'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Pill className="w-3.5 h-3.5 text-emerald-600" />
+              <span>Medicines</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setMobileTab('bill')}
+              className={`flex-1 py-2 px-3 rounded-xl font-bold flex items-center justify-center gap-2 transition cursor-pointer ${
+                mobileTab === 'bill'
+                  ? 'bg-white text-emerald-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <ShoppingCart className="w-3.5 h-3.5 text-emerald-600" />
+              <span>Current Bill</span>
+              {cart.length > 0 && (
+                <span className="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-emerald-600 text-white tabular-nums">
+                  {cart.length}
+                </span>
+              )}
+              {cart.length > 0 && (
+                <span className="text-[11px] font-semibold text-emerald-700 tabular-nums hidden sm:inline">
+                  · ₹{Number(cartSummary.grandTotal || 0).toFixed(0)}
+                </span>
+              )}
+            </button>
+          </div>
+        )}
       </header>
 
       {/* Draft Notification Banner */}
@@ -1049,7 +1298,20 @@ export const POSView: React.FC = () => {
         </div>
       )}
 
-      {/* TWO COLUMN POS LAYOUT: Left Catalog & Right Cart */}
+      {/* QUICK VALUE & PROFIT MODE vs STANDARD PRODUCT BILLING */}
+      {posMode === 'quick' ? (
+        <QuickSummarySalePanel
+          defaultDate={effectiveSaleDate}
+          onSaleCreated={(created) => {
+            setDraftNotification(`Recorded ${created.invoiceNumber} — ₹${Number(created.grandTotal || 0).toFixed(2)} (Profit ₹${Number(created.totalProfit || 0).toFixed(2)})`);
+            try {
+              confetti({ particleCount: 40, spread: 55, origin: { y: 0.7 } });
+            } catch {}
+          }}
+          onInspectReceipt={(sale) => setCompletedSale(sale)}
+        />
+      ) : (
+      /* TWO COLUMN POS LAYOUT: Left Catalog & Right Cart */
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 lg:gap-5 items-start">
         {/* LEFT 7 COLUMNS: Product Search, Category Tabs & Medicine Grid */}
         <div className={`space-y-3 sm:space-y-4 ${mobileTab === 'bill' ? 'hidden lg:block lg:col-span-7' : 'block lg:col-span-7'}`}>
@@ -1151,7 +1413,10 @@ export const POSView: React.FC = () => {
                 const cartCount = getProductCartCount(prod.id);
                 const isInCart = cartCount > 0;
 
-                const defaultUnit = prod.units.find((u) => u.name === 'Strip') || prod.units[0];
+                const safeUnits = (prod.units && prod.units.length > 0)
+                  ? prod.units
+                  : [{ id: 'u1', name: prod.baseUnit || 'Tablet', multiplierToBase: 1, isBaseUnit: true, defaultSellingPrice: prod.sellingPrice || 10 }];
+                const defaultUnit = safeUnits.find((u) => u.name === 'Strip') || safeUnits[0];
 
                 return (
                   <div
@@ -1379,6 +1644,19 @@ export const POSView: React.FC = () => {
             </div>
 
             <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setRecentBillsTab(yesterdayCompletedSales.length > 0 ? 'yesterday' : (draftBills.length > 0 ? 'drafts' : 'all'));
+                  setShowRecentBillsModal(true);
+                }}
+                className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer"
+                title="View yesterday's saved bills and past invoices"
+              >
+                <Clock className="w-3 h-3 text-emerald-600" />
+                <span>Recent Bills</span>
+              </button>
+
               {cart.length > 0 && !activeDraftId && (
                 <button
                   type="button"
@@ -1518,9 +1796,9 @@ export const POSView: React.FC = () => {
                 <input
                   id="pos-sale-date-input"
                   type="date"
-                  value={saleDate}
+                  value={effectiveSaleDate}
                   max={todayStr}
-                  onChange={(e) => setSaleDate(e.target.value)}
+                  onChange={(e) => setSaleDate(e.target.value || todayStr)}
                   className="bg-white border border-slate-200 rounded-lg px-2 py-0.5 text-xs font-semibold text-slate-800 focus:outline-none focus:ring-1 focus:ring-emerald-500 cursor-pointer min-w-0"
                   title="Select billing date (choose a previous date to enter old sales records)"
                 />
@@ -1531,7 +1809,7 @@ export const POSView: React.FC = () => {
                   type="button"
                   onClick={() => setSaleDate(todayStr)}
                   className={`text-[10px] px-2 py-0.5 rounded-md font-semibold transition cursor-pointer ${
-                    saleDate === todayStr
+                    effectiveSaleDate === todayStr
                       ? 'bg-emerald-600 text-white shadow-2xs'
                       : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'
                   }`}
@@ -1543,7 +1821,7 @@ export const POSView: React.FC = () => {
                   type="button"
                   onClick={() => setSaleDate(yesterdayStr)}
                   className={`text-[10px] px-2 py-0.5 rounded-md font-semibold transition cursor-pointer ${
-                    saleDate === yesterdayStr
+                    effectiveSaleDate === yesterdayStr
                       ? 'bg-amber-600 text-white shadow-2xs'
                       : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'
                   }`}
@@ -1554,11 +1832,11 @@ export const POSView: React.FC = () => {
               </div>
             </div>
 
-            {saleDate !== todayStr && (
+            {effectiveSaleDate !== todayStr && (
               <div className="flex items-center justify-between gap-1 px-2 py-1 bg-amber-50 border border-amber-200/80 rounded-lg text-[10px] text-amber-900 font-medium">
                 <div className="flex items-center gap-1 min-w-0 truncate">
                   <Clock className="w-3 h-3 text-amber-600 shrink-0" />
-                  <span>Historical Record: <strong>{new Date(saleDate + 'T12:00:00').toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' })}</strong></span>
+                  <span>Historical Record: <strong>{formatSaleDateLabel(effectiveSaleDate, { day: 'numeric', month: 'short', year: 'numeric' })}</strong></span>
                 </div>
                 <button
                   type="button"
@@ -1693,12 +1971,13 @@ export const POSView: React.FC = () => {
                                 </span>
                               );
                             })()}
-                            {item.product.units.length > 1 && (
+                            {item.product.units && item.product.units.length > 1 && (
                               <select
                                 value={item.selectedUnitId}
                                 onChange={(e) => {
                                   const newUnitId = e.target.value;
-                                  const newUnit = item.product.units.find((u) => u.id === newUnitId);
+                                  const safeUnits = (item.product.units && item.product.units.length > 0) ? item.product.units : [];
+                                  const newUnit = safeUnits.find((u) => u.id === newUnitId);
                                   const isBase = newUnit?.isBaseUnit || newUnit?.multiplierToBase === 1;
                                   const single = getProductSingleTabletPricing(item.product, item.batch);
                                   const newPrice = isBase
@@ -1859,46 +2138,57 @@ export const POSView: React.FC = () => {
 
                           <div>
                             <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">Pack Unit</label>
-                            <select
-                              value={item.selectedUnitId}
-                              onChange={(e) => {
-                                const newUnitId = e.target.value;
-                                const newUnit = item.product.units.find((u) => u.id === newUnitId);
-                                setCart((prev) =>
-                                  prev.map((it, i) =>
-                                    i === idx
-                                      ? {
-                                          ...it,
-                                          selectedUnitId: newUnitId,
-                                          customSellingPricePerUnit: newUnit?.defaultSellingPrice,
-                                        }
-                                      : it
-                                  )
-                                );
-                              }}
-                              className="w-full bg-white border border-slate-200 rounded-lg px-2 py-1 text-[11px] font-semibold text-emerald-800 focus:outline-none"
-                            >
-                              {item.product.units.map((u) => (
-                                <option key={u.id} value={u.id}>
-                                  {u.name} (₹{u.defaultSellingPrice || '—'})
-                                </option>
-                              ))}
-                            </select>
+                            {(() => {
+                              const safeUnits = (item.product.units && item.product.units.length > 0)
+                                ? item.product.units
+                                : [{ id: item.selectedUnitId || 'u1', name: item.product.baseUnit || 'Tablet', multiplierToBase: 1, defaultSellingPrice: item.product.sellingPrice || 10 }];
+                              return (
+                                <select
+                                  value={item.selectedUnitId}
+                                  onChange={(e) => {
+                                    const newUnitId = e.target.value;
+                                    const newUnit = safeUnits.find((u) => u.id === newUnitId);
+                                    setCart((prev) =>
+                                      prev.map((it, i) =>
+                                        i === idx
+                                          ? {
+                                              ...it,
+                                              selectedUnitId: newUnitId,
+                                              customSellingPricePerUnit: newUnit?.defaultSellingPrice,
+                                            }
+                                          : it
+                                      )
+                                    );
+                                  }}
+                                  className="w-full bg-white border border-slate-200 rounded-lg px-2 py-1 text-[11px] font-semibold text-emerald-800 focus:outline-none"
+                                >
+                                  {safeUnits.map((u) => (
+                                    <option key={u.id} value={u.id}>
+                                      {u.name} (₹{u.defaultSellingPrice || '—'})
+                                    </option>
+                                  ))}
+                                </select>
+                              );
+                            })()}
                           </div>
                         </div>
 
                         {/* Loose / Separately sold tablets from strip */}
                         {item.multiplier > 1 && (() => {
-                          const baseUnit = item.product.units.find((u) => u.isBaseUnit || u.multiplierToBase === 1) || item.product.units[item.product.units.length - 1];
+                          const safeUnits = (item.product.units && item.product.units.length > 0)
+                            ? item.product.units
+                            : [{ id: 'u-base', name: item.product.baseUnit || 'Tablet', multiplierToBase: 1, isBaseUnit: true, defaultSellingPrice: 10 }];
+                          const baseUnit = safeUnits.find((u) => u.isBaseUnit || u.multiplierToBase === 1) || safeUnits[safeUnits.length - 1];
                           const secQty = item.secondaryQuantity || 0;
-                          const secPrice = baseUnit.defaultSellingPrice !== undefined && baseUnit.defaultSellingPrice > 0
+                          const secPrice = (baseUnit?.defaultSellingPrice !== undefined && baseUnit.defaultSellingPrice > 0)
                             ? baseUnit.defaultSellingPrice
-                            : Number(((item.unitPrice / item.multiplier) * (baseUnit.multiplierToBase || 1)).toFixed(2));
+                            : Number(((item.unitPrice / (item.multiplier || 1)) * (baseUnit?.multiplierToBase || 1)).toFixed(2));
+                          const baseName = baseUnit?.name || item.product.baseUnit || 'Tablet';
 
                           return (
                             <div className="flex items-center justify-between bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-[11px]">
                               <span className="font-medium text-slate-700">
-                                + Loose {baseUnit.name}s (₹{secPrice.toFixed(2)}/ea):
+                                + Loose {baseName}s (₹{secPrice.toFixed(2)}/ea):
                               </span>
                               <div className="flex items-center gap-1.5">
                                 <button
@@ -2277,11 +2567,11 @@ export const POSView: React.FC = () => {
               )}
 
               {/* Backdated notification banner above complete sale */}
-              {saleDate !== todayStr && (
+              {effectiveSaleDate !== todayStr && (
                 <div className="flex items-center justify-between gap-1.5 px-3 py-1.5 bg-amber-50 border border-amber-200/90 rounded-xl text-[11px] text-amber-900">
                   <div className="flex items-center gap-1.5 font-medium truncate">
                     <Clock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                    <span>Backdated Sale: <strong>{new Date(saleDate + 'T12:00:00').toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' })}</strong></span>
+                    <span>Backdated Sale: <strong>{formatSaleDateLabel(effectiveSaleDate, { day: 'numeric', month: 'short', year: 'numeric' })}</strong></span>
                   </div>
                   <button
                     type="button"
@@ -2301,6 +2591,23 @@ export const POSView: React.FC = () => {
                 </span>
               </div>
 
+              {/* Inline POS Error Alert directly above checkout button */}
+              {posError && (
+                <div className="p-2.5 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl text-xs font-medium flex items-center justify-between animate-in fade-in">
+                  <div className="flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                    <span>{posError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPosError(null)}
+                    className="text-rose-500 hover:text-rose-800 font-bold ml-2 cursor-pointer"
+                  >
+                    ✕
+                  </button>
+                </div>
+              )}
+
               {/* Complete Sale Button */}
               <button
                 id="pos-complete-sale-btn"
@@ -2310,7 +2617,7 @@ export const POSView: React.FC = () => {
                 <CheckCircle2 className="w-4 h-4" />
                 <span>
                   Complete Sale
-                  {saleDate !== todayStr && ` (${new Date(saleDate + 'T12:00:00').toLocaleDateString([], { day: 'numeric', month: 'short' })})`}
+                  {effectiveSaleDate !== todayStr && ` (${formatSaleDateLabel(effectiveSaleDate, { day: 'numeric', month: 'short' })})`}
                   {' '}(<span className="tabular-nums font-semibold">₹{Number(cartSummary.grandTotal || 0).toFixed(2)}</span>)
                 </span>
               </button>
@@ -2318,35 +2625,46 @@ export const POSView: React.FC = () => {
           )}
         </div>
       </div>
+      )}
 
       {/* Floating Bottom Quick Action Bar on Mobile / Compact screens when browsing catalog */}
-      {cart.length > 0 && mobileTab === 'catalog' && (
-        <div className="lg:hidden fixed bottom-18 left-3 right-3 z-40 animate-in slide-in-from-bottom-4 duration-200">
-          <div className="bg-slate-900/95 backdrop-blur-md text-white p-3.5 rounded-2xl shadow-2xl flex items-center justify-between border border-slate-800">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-9 h-9 rounded-xl bg-emerald-500 text-white flex items-center justify-center font-bold shrink-0">
+      {posMode === 'standard' && cart.length > 0 && mobileTab === 'catalog' && (
+        <div className="lg:hidden fixed bottom-3 sm:bottom-4 left-3 right-3 z-50 animate-in slide-in-from-bottom-4 duration-200">
+          <div className="bg-slate-900/95 backdrop-blur-md text-white p-3 sm:p-3.5 rounded-2xl shadow-2xl flex items-center justify-between border border-slate-700">
+            <div className="flex items-center gap-2 min-w-0 flex-1">
+              <div className="w-8 h-8 rounded-xl bg-emerald-500 text-white flex items-center justify-center font-bold shrink-0">
                 <ShoppingCart className="w-4 h-4" />
               </div>
               <div className="min-w-0">
-                <div className="text-xs font-semibold flex items-center gap-1.5 truncate">
-                  <span>{cart.length} item{cart.length > 1 ? 's' : ''} in Bill</span>
-                  <span className="text-emerald-400 font-semibold tabular-nums">• ₹{Number(cartSummary.grandTotal || 0).toFixed(2)}</span>
+                <div className="text-xs font-bold flex items-center gap-1.5 truncate">
+                  <span>{cart.length} item{cart.length > 1 ? 's' : ''}</span>
+                  <span className="text-emerald-400 font-bold tabular-nums">• ₹{Number(cartSummary.grandTotal || 0).toFixed(2)}</span>
                 </div>
-                <div className="text-[11px] text-slate-300">Tap to review & complete sale</div>
+                <div className="text-[10px] text-slate-300 truncate">Tap to review or complete bill</div>
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={() => {
-                setMobileTab('bill');
-                document.getElementById('pos-current-bill-card')?.scrollIntoView({ behavior: 'smooth' });
-              }}
-              className="px-3.5 py-2 bg-emerald-500 hover:bg-emerald-600 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-md active:scale-95 transition cursor-pointer shrink-0 ml-2"
-            >
-              <span>View Bill</span>
-              <ArrowRight className="w-3.5 h-3.5" />
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0 ml-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileTab('bill');
+                  document.getElementById('pos-current-bill-card')?.scrollIntoView({ behavior: 'smooth' });
+                }}
+                className="px-2.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-semibold transition cursor-pointer"
+              >
+                Bill Details
+              </button>
+              <button
+                type="button"
+                id="pos-mobile-quick-complete-btn"
+                onClick={handleCheckout}
+                className="px-3.5 py-2 bg-emerald-500 hover:bg-emerald-600 text-white rounded-xl text-xs font-bold flex items-center gap-1 shadow-md active:scale-95 transition cursor-pointer"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>Complete</span>
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -2387,8 +2705,11 @@ export const POSView: React.FC = () => {
                 <div className="divide-y divide-slate-100">
                   {getAlternativeProducts(viewingAlternativesFor.id).map((alt) => {
                     const altStock = getProductTotalStock(alt.id);
-                    const tabletUnit = alt.units.find((u) => u.name === 'Tablet') || alt.units[0];
-                    const stripUnit = alt.units.find((u) => u.name === 'Strip');
+                    const safeUnits = (alt.units && alt.units.length > 0)
+                      ? alt.units
+                      : [{ id: 'u1', name: alt.baseUnit || 'Tablet', multiplierToBase: 1, isBaseUnit: true, defaultSellingPrice: alt.sellingPrice || 10 }];
+                    const tabletUnit = safeUnits.find((u) => u.name === 'Tablet') || safeUnits[0];
+                    const stripUnit = safeUnits.find((u) => u.name === 'Strip');
 
                     return (
                       <div
@@ -2497,7 +2818,10 @@ export const POSView: React.FC = () => {
           ? previewImagesProduct.images
           : (previewImagesProduct.image ? [previewImagesProduct.image] : ['https://images.unsplash.com/photo-1584308666744-24d5c474f2ae?w=400&auto=format&fit=crop&q=60']);
         const currentImg = images[activePreviewIndex] || images[0];
-        const primaryUnit = previewImagesProduct.units[0];
+        const safeUnits = (previewImagesProduct.units && previewImagesProduct.units.length > 0)
+          ? previewImagesProduct.units
+          : [{ id: 'u1', name: previewImagesProduct.baseUnit || 'Tablet', multiplierToBase: 1, defaultSellingPrice: previewImagesProduct.sellingPrice || 10 }];
+        const primaryUnit = safeUnits[0];
 
         return (
           <div
@@ -2626,6 +2950,536 @@ export const POSView: React.FC = () => {
                   <Plus className="w-3.5 h-3.5" />
                   <span>Add to Bill</span>
                 </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Recent & Saved Bills Modal (Drafts, Yesterday's Invoices, Today's & Past Bills) */}
+      {showRecentBillsModal && (() => {
+        const q = recentBillsSearch.toLowerCase().trim();
+
+        const filterSale = (s: Sale) => {
+          if (!q) return true;
+          const matchInv = (s.invoiceNumber || '').toLowerCase().includes(q);
+          const matchCust = (s.customerName || '').toLowerCase().includes(q);
+          const matchPhone = (s.customerPhone || '').includes(q);
+          const matchItem = (s.items || []).some((it) => (it.productName || '').toLowerCase().includes(q));
+          return matchInv || matchCust || matchPhone || matchItem;
+        };
+
+        const filterDraft = (d: POSDraftBill) => {
+          if (!q) return true;
+          const matchNum = `draft #${d.draftNumber}`.includes(q);
+          const matchCust = (d.customerName || '').toLowerCase().includes(q);
+          const matchPhone = (d.customerPhone || '').includes(q);
+          const matchItem = (d.cart || []).some((it) => (it.product?.name || '').toLowerCase().includes(q));
+          return matchNum || matchCust || matchPhone || matchItem;
+        };
+
+        const activeLast2DaysSales = last2DaysCompletedSales.filter(filterSale);
+        const activeYesterdaySales = yesterdayCompletedSales.length > 0
+          ? yesterdayCompletedSales.filter(filterSale)
+          : latestPastDateInfo.sales.filter(filterSale);
+
+        const activeDraftList = draftBills.filter(filterDraft);
+        const activeTodaySales = todayCompletedSales.filter(filterSale);
+        const activeAllSales = sales.filter(filterSale);
+
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 animate-in fade-in duration-150"
+            onClick={() => setShowRecentBillsModal(false)}
+          >
+            <div
+              className="bg-white rounded-2xl max-w-2xl w-full max-h-[90vh] overflow-hidden shadow-2xl border border-slate-200 flex flex-col animate-in zoom-in-95 duration-150"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {/* Modal Header */}
+              <div className="p-4 border-b border-slate-100 flex items-center justify-between gap-3 bg-white">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-emerald-100 text-emerald-800 flex items-center justify-center font-bold">
+                    <Clock className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-base font-bold text-slate-900">Recent Bills & Saved Invoices</h3>
+                    <p className="text-xs text-slate-500">
+                      View recent sales from today, yesterday, saved drafts, and reprint past invoices
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowRecentBillsModal(false)}
+                  className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition cursor-pointer"
+                  title="Close"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {/* Search & Tabs */}
+              <div className="p-3 bg-slate-50 border-b border-slate-200/80 space-y-2.5">
+                {/* Search Bar */}
+                <div className="relative">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={recentBillsSearch}
+                    onChange={(e) => setRecentBillsSearch(e.target.value)}
+                    placeholder="Search by invoice #, customer name, medicine, or phone..."
+                    className="w-full bg-white border border-slate-200 rounded-xl pl-9 pr-8 py-2 text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition"
+                  />
+                  {recentBillsSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setRecentBillsSearch('')}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                {/* Filter Tabs */}
+                <div className="flex flex-wrap gap-1.5 text-xs font-semibold">
+                  <button
+                    type="button"
+                    onClick={() => setRecentBillsTab('last2days')}
+                    className={`px-3 py-1.5 rounded-xl transition cursor-pointer flex items-center gap-1.5 ${
+                      recentBillsTab === 'last2days'
+                        ? 'bg-emerald-600 text-white shadow-xs font-bold'
+                        : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
+                    }`}
+                  >
+                    <span>Last 2 Days ({last2DaysCompletedSales.length})</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setRecentBillsTab('yesterday')}
+                    className={`px-3 py-1.5 rounded-xl transition cursor-pointer flex items-center gap-1.5 ${
+                      recentBillsTab === 'yesterday'
+                        ? 'bg-emerald-600 text-white shadow-xs font-bold'
+                        : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
+                    }`}
+                  >
+                    <span>
+                      {yesterdayCompletedSales.length > 0
+                        ? `Yesterday (${yesterdayCompletedSales.length})`
+                        : latestPastDateInfo.formatted
+                        ? `Yesterday / Latest: ${latestPastDateInfo.formatted} (${latestPastDateInfo.sales.length})`
+                        : 'Yesterday (0)'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setRecentBillsTab('today')}
+                    className={`px-3 py-1.5 rounded-xl transition cursor-pointer flex items-center gap-1.5 ${
+                      recentBillsTab === 'today'
+                        ? 'bg-emerald-600 text-white shadow-xs font-bold'
+                        : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
+                    }`}
+                  >
+                    <span>Today ({todayCompletedSales.length})</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setRecentBillsTab('drafts')}
+                    className={`px-3 py-1.5 rounded-xl transition cursor-pointer flex items-center gap-1.5 ${
+                      recentBillsTab === 'drafts'
+                        ? 'bg-amber-600 text-white shadow-xs font-bold'
+                        : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
+                    }`}
+                  >
+                    <Bookmark className="w-3.5 h-3.5" />
+                    <span>Drafts on Hold ({draftBills.length})</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setRecentBillsTab('all')}
+                    className={`px-3 py-1.5 rounded-xl transition cursor-pointer flex items-center gap-1.5 ${
+                      recentBillsTab === 'all'
+                        ? 'bg-emerald-600 text-white shadow-xs font-bold'
+                        : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
+                    }`}
+                  >
+                    <span>All Invoices ({sales.length})</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* List Content */}
+              <div className="flex-1 overflow-y-auto p-3 sm:p-4 space-y-2.5 min-h-[280px]">
+                {/* 0. LAST 2 DAYS BILLS TAB */}
+                {recentBillsTab === 'last2days' && (
+                  <>
+                    {activeLast2DaysSales.length === 0 ? (
+                      <div className="p-8 text-center text-slate-400">
+                        <Receipt className="w-8 h-8 mx-auto mb-2 text-slate-300" />
+                        <p className="text-sm font-semibold text-slate-700">No Invoices in the Last 2 Days</p>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          Check "All Invoices" to browse all {sales.length} historical invoices.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => setRecentBillsTab('all')}
+                          className="mt-3 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-semibold cursor-pointer"
+                        >
+                          View All {sales.length} Invoices
+                        </button>
+                      </div>
+                    ) : (
+                      activeLast2DaysSales.map((sale) => (
+                        <div
+                          key={sale.id}
+                          className="bg-white rounded-xl border border-slate-200 p-3 hover:border-emerald-400 transition flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs group"
+                        >
+                          <div className="space-y-1">
+                            <div className="flex items-center gap-2">
+                              <span className="font-bold text-xs text-slate-900 group-hover:text-emerald-700 transition">
+                                {sale.invoiceNumber}
+                              </span>
+                              <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200">
+                                {sale.paymentMethod || 'Cash'}
+                              </span>
+                              <span className="text-xs font-bold text-slate-800">
+                                {sale.customerName || 'Walk-in Customer'}
+                              </span>
+                              {sale.customerPhone && (
+                                <span className="text-[11px] text-slate-400">({sale.customerPhone})</span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-slate-600">
+                              {(sale.items || []).length} item{(sale.items || []).length !== 1 ? 's' : ''} •{' '}
+                              {(sale.items || []).slice(0, 3).map((it) => `${it.productName} (x${it.quantityInUnit || it.quantity || 1})`).join(', ')}
+                              {(sale.items || []).length > 3 && '...'}
+                            </div>
+                            <div className="text-[10px] text-slate-400">
+                              {sale.dateTime ? new Date(sale.dateTime).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : ''}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-between sm:justify-end gap-2 pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-100">
+                            <div className="text-right mr-2">
+                              <div className="text-xs text-slate-400">Total</div>
+                              <div className="text-sm font-bold text-emerald-700">₹{Number(sale.grandTotal ?? sale.totalAmount ?? 0).toFixed(2)}</div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowRecentBillsModal(false);
+                                setCompletedSale(sale);
+                              }}
+                              className="px-2.5 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 text-xs font-bold transition flex items-center gap-1 cursor-pointer shadow-2xs"
+                              title="Reprint receipt or export invoice"
+                            >
+                              <Printer className="w-3.5 h-3.5 text-emerald-700" />
+                              <span>View Receipt</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleLoadSaleToCart(sale)}
+                              className="px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold transition cursor-pointer"
+                              title="Load items to active cart for re-bill"
+                            >
+                              Re-order
+                            </button>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </>
+                )}
+                {/* 1. DRAFTS TAB */}
+                {recentBillsTab === 'drafts' && (
+                  <>
+                    {activeDraftList.length === 0 ? (
+                      <div className="p-8 text-center text-slate-400">
+                        <Bookmark className="w-8 h-8 mx-auto mb-2 text-slate-300" />
+                        <p className="text-sm font-semibold text-slate-700">No Draft Bills on Hold</p>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          Click "Save as Draft" in the billing cart to park a bill without losing items.
+                        </p>
+                      </div>
+                    ) : (
+                      activeDraftList.map((draft) => (
+                        <div
+                          key={draft.id}
+                          className="bg-white rounded-xl border border-amber-200 p-3 hover:border-amber-400 transition flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs"
+                        >
+                          <div className="space-y-1">
+                            <div className="flex items-center gap-2">
+                              <span className="font-bold text-xs text-amber-900 bg-amber-100 px-2 py-0.5 rounded-md border border-amber-300">
+                                Draft #{draft.draftNumber}
+                              </span>
+                              <span className="text-xs font-bold text-slate-900">
+                                {draft.customerName}
+                              </span>
+                              {draft.customerPhone && (
+                                <span className="text-[11px] text-slate-500">({draft.customerPhone})</span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-slate-500">
+                              {draft.itemsCount} item{draft.itemsCount !== 1 ? 's' : ''} •{' '}
+                              {(draft.cart || []).slice(0, 3).map((it) => it.product?.name).join(', ')}
+                              {(draft.cart || []).length > 3 && '...'}
+                            </div>
+                            <div className="text-[10px] text-slate-400">
+                              Saved: {draft.createdAt ? new Date(draft.createdAt).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }) : 'Recently'}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-between sm:justify-end gap-2 pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-100">
+                            <div className="text-right mr-2">
+                              <div className="text-xs text-slate-400">Total</div>
+                              <div className="text-sm font-bold text-emerald-700">₹{Number(draft.grandTotal || 0).toFixed(2)}</div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                handleResumeDraft(draft);
+                                setShowRecentBillsModal(false);
+                              }}
+                              className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold transition shadow-xs cursor-pointer flex items-center gap-1"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                              <span>Resume & Bill</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => handleDeleteDraft(draft.id, e)}
+                              className="p-1.5 rounded-xl text-rose-500 hover:bg-rose-50 transition cursor-pointer"
+                              title="Delete draft"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </>
+                )}
+
+                {/* 2. YESTERDAY'S BILLS TAB */}
+                {recentBillsTab === 'yesterday' && (
+                  <>
+                    {yesterdayCompletedSales.length === 0 && latestPastDateInfo.sales.length > 0 && (
+                      <div className="p-3 bg-amber-50 rounded-xl border border-amber-200 text-xs text-amber-900 flex items-center justify-between gap-2">
+                        <div>
+                          <strong>Notice:</strong> No invoices on exact calendar date {yesterdayStr}.
+                          Showing <strong>{latestPastDateInfo.sales.length} invoices</strong> from the latest active recorded day (<strong>{latestPastDateInfo.formatted}</strong>).
+                        </div>
+                      </div>
+                    )}
+
+                    {activeYesterdaySales.length === 0 ? (
+                      <div className="p-8 text-center text-slate-400">
+                        <Receipt className="w-8 h-8 mx-auto mb-2 text-slate-300" />
+                        <p className="text-sm font-semibold text-slate-700">No Invoices Found for Yesterday</p>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          Check "All Invoices" to view all {sales.length} past sales records across all dates.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => setRecentBillsTab('all')}
+                          className="mt-3 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-semibold cursor-pointer"
+                        >
+                          View All {sales.length} Invoices
+                        </button>
+                      </div>
+                    ) : (
+                      activeYesterdaySales.map((sale) => (
+                        <div
+                          key={sale.id}
+                          className="bg-white rounded-xl border border-slate-200 p-3 hover:border-emerald-400 transition flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs group"
+                        >
+                          <div className="space-y-1">
+                            <div className="flex items-center gap-2">
+                              <span className="font-bold text-xs text-slate-900 group-hover:text-emerald-700 transition">
+                                {sale.invoiceNumber}
+                              </span>
+                              <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200">
+                                {sale.paymentMethod || 'Cash'}
+                              </span>
+                              <span className="text-xs font-bold text-slate-800">
+                                {sale.customerName || 'Walk-in Customer'}
+                              </span>
+                              {sale.customerPhone && (
+                                <span className="text-[11px] text-slate-400">({sale.customerPhone})</span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-slate-600">
+                              {(sale.items || []).length} item{(sale.items || []).length !== 1 ? 's' : ''} •{' '}
+                              {(sale.items || []).slice(0, 3).map((it) => `${it.productName} (x${it.quantityInUnit || it.quantity || 1})`).join(', ')}
+                              {(sale.items || []).length > 3 && '...'}
+                            </div>
+                            <div className="text-[10px] text-slate-400">
+                              {sale.dateTime ? new Date(sale.dateTime).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : ''}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-between sm:justify-end gap-2 pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-100">
+                            <div className="text-right mr-2">
+                              <div className="text-xs text-slate-400">Total</div>
+                              <div className="text-sm font-bold text-emerald-700">₹{Number(sale.grandTotal ?? sale.totalAmount ?? 0).toFixed(2)}</div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowRecentBillsModal(false);
+                                setCompletedSale(sale);
+                              }}
+                              className="px-2.5 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 text-xs font-bold transition flex items-center gap-1 cursor-pointer shadow-2xs"
+                              title="Reprint receipt or export invoice"
+                            >
+                              <Printer className="w-3.5 h-3.5 text-emerald-700" />
+                              <span>View Receipt</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleLoadSaleToCart(sale)}
+                              className="px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold transition cursor-pointer"
+                              title="Load items to active cart for re-bill"
+                            >
+                              Re-order
+                            </button>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </>
+                )}
+
+                {/* 3. TODAY'S BILLS TAB */}
+                {recentBillsTab === 'today' && (
+                  <>
+                    {activeTodaySales.length === 0 ? (
+                      <div className="p-8 text-center text-slate-400">
+                        <Receipt className="w-8 h-8 mx-auto mb-2 text-slate-300" />
+                        <p className="text-sm font-semibold text-slate-700">No Invoices Recorded Today Yet</p>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          Invoices completed today will appear here with instant reprint and re-order actions.
+                        </p>
+                      </div>
+                    ) : (
+                      activeTodaySales.map((sale) => (
+                        <div
+                          key={sale.id}
+                          className="bg-white rounded-xl border border-slate-200 p-3 hover:border-emerald-400 transition flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs group"
+                        >
+                          <div className="space-y-1">
+                            <div className="flex items-center gap-2">
+                              <span className="font-bold text-xs text-slate-900 group-hover:text-emerald-700 transition">
+                                {sale.invoiceNumber}
+                              </span>
+                              <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200">
+                                {sale.paymentMethod || 'Cash'}
+                              </span>
+                              <span className="text-xs font-bold text-slate-800">
+                                {sale.customerName || 'Walk-in Customer'}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-slate-600">
+                              {(sale.items || []).length} item{(sale.items || []).length !== 1 ? 's' : ''} •{' '}
+                              {(sale.items || []).slice(0, 3).map((it) => `${it.productName} (x${it.quantityInUnit || it.quantity || 1})`).join(', ')}
+                            </div>
+                            <div className="text-[10px] text-slate-400">
+                              {sale.dateTime ? new Date(sale.dateTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-between sm:justify-end gap-2 pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-100">
+                            <div className="text-right mr-2">
+                              <div className="text-xs text-slate-400">Total</div>
+                              <div className="text-sm font-bold text-emerald-700">₹{Number(sale.grandTotal ?? sale.totalAmount ?? 0).toFixed(2)}</div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowRecentBillsModal(false);
+                                setCompletedSale(sale);
+                              }}
+                              className="px-2.5 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 text-xs font-bold transition flex items-center gap-1 cursor-pointer shadow-2xs"
+                            >
+                              <Printer className="w-3.5 h-3.5 text-emerald-700" />
+                              <span>View Receipt</span>
+                            </button>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </>
+                )}
+
+                {/* 4. ALL INVOICES TAB */}
+                {recentBillsTab === 'all' && (
+                  <>
+                    {activeAllSales.length === 0 ? (
+                      <div className="p-8 text-center text-slate-400">
+                        <Receipt className="w-8 h-8 mx-auto mb-2 text-slate-300" />
+                        <p className="text-sm font-semibold text-slate-700">No Invoices Match Your Search</p>
+                      </div>
+                    ) : (
+                      activeAllSales.map((sale) => (
+                        <div
+                          key={sale.id}
+                          className="bg-white rounded-xl border border-slate-200 p-3 hover:border-emerald-400 transition flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs group"
+                        >
+                          <div className="space-y-1">
+                            <div className="flex items-center gap-2">
+                              <span className="font-bold text-xs text-slate-900 group-hover:text-emerald-700 transition">
+                                {sale.invoiceNumber}
+                              </span>
+                              <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200">
+                                {sale.paymentMethod || 'Cash'}
+                              </span>
+                              <span className="text-xs font-bold text-slate-800">
+                                {sale.customerName || 'Walk-in Customer'}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-slate-600">
+                              {(sale.items || []).length} item{(sale.items || []).length !== 1 ? 's' : ''} •{' '}
+                              {(sale.items || []).slice(0, 3).map((it) => `${it.productName} (x${it.quantityInUnit || it.quantity || 1})`).join(', ')}
+                            </div>
+                            <div className="text-[10px] text-slate-400">
+                              {sale.dateTime ? new Date(sale.dateTime).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : ''}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-between sm:justify-end gap-2 pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-100">
+                            <div className="text-right mr-2">
+                              <div className="text-xs text-slate-400">Total</div>
+                              <div className="text-sm font-bold text-emerald-700">₹{Number(sale.grandTotal ?? sale.totalAmount ?? 0).toFixed(2)}</div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowRecentBillsModal(false);
+                                setCompletedSale(sale);
+                              }}
+                              className="px-2.5 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 text-xs font-bold transition flex items-center gap-1 cursor-pointer shadow-2xs"
+                            >
+                              <Printer className="w-3.5 h-3.5 text-emerald-700" />
+                              <span>View Receipt</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleLoadSaleToCart(sale)}
+                              className="px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold transition cursor-pointer"
+                            >
+                              Re-order
+                            </button>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </>
+                )}
               </div>
             </div>
           </div>

@@ -1,0 +1,5 @@
+﻿Month,Period Label,Total Invoices (Combined All Sources),Total Sales INR (Combined),Total Cost INR (Combined),Total Profit INR (Combined),Profit Margin (%),Local PostgreSQL Invoices,Firestore-Only Invoices (Missing from Local DB)
+2026-11,Current Month (Nov 2026),274,18142.76,13100.90,4809.80,26.51,15,259
+2026-10,Last Month (Oct 2026),466,20854.25,14638.50,5666.87,27.17,373,93
+2026-09,Sep 2026,167,8919.31,4588.77,2448.52,27.45,162,5
+ALL,Grand Total (Sep-Nov 2026),907,47916.32,32328.16,12925.20,26.97,550,357

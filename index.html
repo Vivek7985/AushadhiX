@@ -20,6 +20,11 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+    <style>
+      html, body, button, a, input, select, textarea {
+        touch-action: manipulation;
+      }
+    </style>
     <script>
       // Strict zoom prevention for mobile PWA & browsers
       document.addEventListener('gesturestart', function (e) {
@@ -40,23 +45,6 @@
           }
         },
         { passive: false }
-      );
-      // Prevent double-tap zooming on touch screens
-      var lastTouchEnd = 0;
-      document.addEventListener(
-        'touchend',
-        function (e) {
-          var now = Date.now();
-          if (now - lastTouchEnd <= 300) {
-            // Only prevent if not tapping an interactive input/textarea
-            var tag = e.target && e.target.tagName ? e.target.tagName.toLowerCase() : '';
-            if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') {
-              e.preventDefault();
-            }
-          }
-          lastTouchEnd = now;
-        },
-        false
       );
       // Prevent Ctrl + Wheel zoom on desktops/trackpads
       window.addEventListener(

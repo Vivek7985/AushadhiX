@@ -143,10 +143,10 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
     return dates[0] || startOfMonthStr;
   }, [sales, startOfMonthStr]);
 
-  // Primary Start & End Date State (Default: Last 30 Days to include recent genuine bills)
-  const [startDate, setStartDate] = useState<string>(() => thirtyDaysAgoStr);
+  // Primary Start & End Date State (Default: All Records so all older historical invoices are immediately visible)
+  const [startDate, setStartDate] = useState<string>(() => earliestSaleDateStr);
   const [endDate, setEndDate] = useState<string>(todayStr);
-  const [activePreset, setActivePreset] = useState<DatePreset>('30days');
+  const [activePreset, setActivePreset] = useState<DatePreset>('all');
 
   // Interactive Calendar Navigation
   const [viewYear, setViewYear] = useState<number>(() => now.getFullYear());

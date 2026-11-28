@@ -18,7 +18,7 @@ import firebaseConfig from '../../firebase-applet-config.json';
 
 // Reduce console noise from internal Firestore retry backoffs
 try {
-  setLogLevel('error');
+  setLogLevel('silent');
 } catch {}
 
 // Initialize Firebase App
@@ -28,9 +28,9 @@ const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
 // CRITICAL per firebase skill: The app will fail if firestoreDatabaseId is not specified
 export const activeDatabaseId = firebaseConfig.firestoreDatabaseId;
 
-// Storage key and helpers for Firestore transient backoff
+// Storage key and helpers for Firestore quota backoff
 export const QUOTA_STORAGE_KEY = 'aushadhix_firestore_quota_exhausted';
-const QUOTA_COOLDOWN_MS = 10 * 1000; // 10 seconds transient backoff only, never block sales
+const QUOTA_COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes backoff when daily quota is reached
 
 export function isFirestoreQuotaExhausted(): boolean {
   if (typeof window === 'undefined') return false;
@@ -54,8 +54,10 @@ export function markFirestoreQuotaExhausted(reason?: string) {
   try {
     localStorage.setItem(QUOTA_STORAGE_KEY, Date.now().toString());
     console.warn(
-      `[Firestore] Transient rate notice (${reason || 'temporary'}). Queuing for automatic retry.`
+      `[Firestore] Daily quota reached. Operating safely in offline mode with PostgreSQL.`
     );
+    // Pause network calls to stop retry storm and console backoff errors
+    disableNetwork(db).catch(() => {});
     window.dispatchEvent(new CustomEvent('firestore-quota-status', { detail: { exhausted: true, reason } }));
   } catch {}
 }
@@ -65,6 +67,7 @@ export async function tryReenableFirestoreNetwork(): Promise<boolean> {
     if (typeof window !== 'undefined') {
       localStorage.removeItem(QUOTA_STORAGE_KEY);
     }
+    await enableNetwork(db).catch(() => {});
     const ok = await testFirestoreConnection();
     if (ok) {
       window.dispatchEvent(new CustomEvent('firestore-quota-status', { detail: { exhausted: false } }));
@@ -135,9 +138,10 @@ export async function testFirestoreConnection(): Promise<boolean> {
     if (
       errCode === 'resource-exhausted' ||
       errMsg.includes('Quota limit exceeded') ||
+      errMsg.toLowerCase().includes('quota exceeded') ||
       errMsg.includes('resource-exhausted')
     ) {
-      markFirestoreQuotaExhausted('Free daily write units per project exceeded');
+      markFirestoreQuotaExhausted('Free daily Firestore quota reached');
       return false;
     }
     if (

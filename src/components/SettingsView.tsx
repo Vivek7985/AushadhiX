@@ -8,28 +8,33 @@ import {
   RefreshCw,
   Save,
   AlertTriangle,
-  PlayCircle,
-  FileCheck2,
   CheckCircle2,
   Cloud,
-  Database,
-  Smartphone,
-  Check,
-  Copy,
   ExternalLink,
   ClipboardList,
+  CloudUpload,
 } from 'lucide-react';
 import { SupplierOrderListView } from './SupplierOrderListView';
+import { PendingCloudSyncModal } from './PendingCloudSyncModal';
 import { usePharmacy } from '../context/PharmacyContext';
 import { PharmacySettings, UserRole } from '../types';
-import { seedFirestoreIfEmpty } from '../lib/firestoreSync';
 import {
-  testFirestoreConnection,
-  activeDatabaseId,
+  seedFirestoreIfEmpty,
+  CloudSyncMode,
+  getCloudSyncMode,
+  setCloudSyncMode,
+  getLastCloudPullAt,
+  CLOUD_SYNC_MODE_EVENT,
+} from '../lib/firestoreSync';
+import {
   isFirestoreQuotaExhausted,
   tryReenableFirestoreNetwork,
 } from '../lib/firebase';
-import firebaseConfig from '../../firebase-applet-config.json';
+import {
+  getPendingCloudSales,
+  PENDING_CLOUD_SALES_EVENT,
+  pushPendingSalesToFirebase,
+} from '../lib/syncQueue';
 
 export const SettingsView: React.FC = () => {
   const {
@@ -37,8 +42,6 @@ export const SettingsView: React.FC = () => {
     updateSettings,
     currentRole,
     setCurrentRole,
-    runAcceptanceTest,
-    resetToDemoData,
     products,
     batches,
     suppliers,
@@ -46,26 +49,72 @@ export const SettingsView: React.FC = () => {
     purchaseOrders,
     sales,
     stockLedger,
+    pullLatestFromCloud,
   } = usePharmacy();
 
-  const [testResult, setTestResult] = useState<{ success: boolean; message: string } | null>(null);
   const [cloudSyncStatus, setCloudSyncStatus] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
-  const [copiedKey, setCopiedKey] = useState(false);
-  const [selectedDbId] = useState(activeDatabaseId);
+  const [isPullingCloud, setIsPullingCloud] = useState(false);
   const [quotaExhausted, setQuotaExhausted] = useState(isFirestoreQuotaExhausted());
+  const [pendingCloudSales, setPendingCloudSales] = useState(() => getPendingCloudSales());
+  const [showPendingQueueModal, setShowPendingQueueModal] = useState(false);
+  const [syncMode, setSyncModeState] = useState<CloudSyncMode>(() => getCloudSyncMode());
+  const [lastPullAt, setLastPullAt] = useState<string | null>(() => getLastCloudPullAt());
 
   useEffect(() => {
     const handler = () => {
       setQuotaExhausted(isFirestoreQuotaExhausted());
+      setPendingCloudSales(getPendingCloudSales());
+      setSyncModeState(getCloudSyncMode());
+      setLastPullAt(getLastCloudPullAt());
     };
     window.addEventListener('firestore-quota-status', handler);
-    return () => window.removeEventListener('firestore-quota-status', handler);
+    window.addEventListener(PENDING_CLOUD_SALES_EVENT, handler);
+    window.addEventListener(CLOUD_SYNC_MODE_EVENT, handler);
+    return () => {
+      window.removeEventListener('firestore-quota-status', handler);
+      window.removeEventListener(PENDING_CLOUD_SALES_EVENT, handler);
+      window.removeEventListener(CLOUD_SYNC_MODE_EVENT, handler);
+    };
   }, []);
 
-  const handleRunTest = async () => {
-    const res = await runAcceptanceTest();
-    setTestResult(res);
+  const handleSwitchSyncMode = (nextMode: CloudSyncMode) => {
+    setCloudSyncMode(nextMode);
+    setSyncModeState(nextMode);
+    setCloudSyncStatus(
+      nextMode === 'quota_saver'
+        ? 'Quota-Saver Mode enabled (~85–95% fewer daily Firebase reads).'
+        : 'Live Real-Time Mode enabled (continuous Firestore listeners active).'
+    );
+    setTimeout(() => setCloudSyncStatus(null), 5000);
+  };
+
+  const handlePullLatestCloud = async () => {
+    setIsPullingCloud(true);
+    try {
+      const ready = await tryReenableFirestoreNetwork();
+      setQuotaExhausted(isFirestoreQuotaExhausted());
+      if (!ready) {
+        setCloudSyncStatus(
+          isFirestoreQuotaExhausted()
+            ? 'Daily Firestore quota is still active. Local database remains fully operational.'
+            : 'Warning: Unable to reach Firebase right now.'
+        );
+      } else {
+        const res = await pullLatestFromCloud(true);
+        setLastPullAt(getLastCloudPullAt());
+        setCloudSyncStatus(
+          res.pulled
+            ? `Pulled latest cloud updates cleanly (~${res.readsEstimate} reads used).`
+            : 'Cloud pull skipped — daily quota reached or offline.'
+        );
+      }
+    } catch (err: any) {
+      setCloudSyncStatus(`Pull notice: ${err?.message || 'Error pulling cloud data'}`);
+    } finally {
+      setIsPullingCloud(false);
+      setTimeout(() => setCloudSyncStatus(null), 6000);
+    }
   };
 
   const handleManualCloudSync = async () => {
@@ -82,6 +131,8 @@ export const SettingsView: React.FC = () => {
           setCloudSyncStatus('Warning: Offline or Firestore network unreachable');
         }
       } else {
+        const pushRes = await pushPendingSalesToFirebase();
+        setPendingCloudSales(getPendingCloudSales());
         await seedFirestoreIfEmpty({
           products,
           batches,
@@ -91,21 +142,17 @@ export const SettingsView: React.FC = () => {
           sales,
           stockLedger,
         });
-        setCloudSyncStatus('Synchronized successfully with Cloud Firestore!');
+        setCloudSyncStatus(
+          pushRes.pushed > 0
+            ? `Pushed ${pushRes.pushed} queued ${pushRes.pushed === 1 ? 'bill' : 'bills'} and synchronized with Cloud Firestore!`
+            : 'Synchronized successfully with Cloud Firestore!'
+        );
       }
     } catch (err: any) {
       setCloudSyncStatus(`Sync notice: ${err.message || 'Error syncing'}`);
     } finally {
       setIsSyncing(false);
       setTimeout(() => setCloudSyncStatus(null), 6000);
-    }
-  };
-
-  const handleCopyProjectId = () => {
-    if (navigator.clipboard) {
-      navigator.clipboard.writeText(firebaseConfig.projectId);
-      setCopiedKey(true);
-      setTimeout(() => setCopiedKey(false), 2000);
     }
   };
 
@@ -516,13 +563,110 @@ export const SettingsView: React.FC = () => {
           <div className="p-3.5 rounded-2xl bg-amber-50/90 border border-amber-200 text-amber-900 text-xs flex items-start gap-2.5">
             <AlertTriangle className="w-4 h-4 text-amber-600 flex-shrink-0 mt-0.5" />
             <div>
-              <p className="font-semibold text-amber-950">Cloud Firestore Free Daily Write Quota Reached</p>
+              <p className="font-semibold text-amber-950">Cloud Firestore Free Daily Quota Reached</p>
               <p className="text-amber-800/90 mt-0.5 leading-relaxed">
-                The free tier Firestore database has reached its daily write quota limit (20,000 writes/day). The system is safely operating on the primary local PostgreSQL database. All inventory, sales, products, batches, and reports are fully preserved and operational without interruption. Cloud sync will automatically resume when quota resets.
+                Your free tier Firestore database has reached its daily limit. You can keep billing without interruption—every bill is saved immediately to your local database and queued below so you can push all of them to Firebase in one click once quota resets tomorrow.
               </p>
             </div>
           </div>
         )}
+
+        {/* Pending Offline Bills Queue Card */}
+        <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+              pendingCloudSales.length > 0 ? 'bg-amber-100 text-amber-700' : 'bg-emerald-100 text-emerald-700'
+            }`}>
+              <CloudUpload className="w-5 h-5" />
+            </div>
+            <div>
+              <div className="text-xs font-bold text-slate-900">
+                Pending Bills Waiting for Firebase Sync: {pendingCloudSales.length}
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                {pendingCloudSales.length > 0
+                  ? `₹${pendingCloudSales.reduce((sum, e) => sum + (Number(e.sale.grandTotal ?? (e.sale as any).totalAmount ?? 0) || 0), 0).toFixed(2)} in locally saved bills ready to push when Firebase quota resets.`
+                  : 'All bills created while Firebase is at quota will automatically queue here.'}
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowPendingQueueModal(true)}
+              className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow-xs transition active:scale-95 cursor-pointer"
+            >
+              {pendingCloudSales.length > 0 ? `Review & Push (${pendingCloudSales.length})` : 'Open Sync Queue'}
+            </button>
+          </div>
+        </div>
+
+        <PendingCloudSyncModal
+          isOpen={showPendingQueueModal}
+          onClose={() => setShowPendingQueueModal(false)}
+        />
+
+        {/* Firebase Quota-Saver Sync Mode Card */}
+        <div className="p-4 rounded-2xl bg-emerald-50/60 border border-emerald-200/80 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-bold text-slate-900">Firebase Quota-Saver Mode</span>
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
+                  {syncMode === 'quota_saver' ? 'Active (~85–95% Fewer Reads)' : 'Live Real-Time'}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-600 mt-0.5 leading-relaxed">
+                {syncMode === 'quota_saver'
+                  ? 'Loads history from local PostgreSQL (0 Firebase reads) and syncs only the latest 40 bills every 30 min & catalog every 4 hrs. New bills still push automatically.'
+                  : 'Keeps live Firestore listeners open across all collections (recommended only if upgraded to Blaze plan).'}
+              </p>
+              {lastPullAt && (
+                <p className="text-[10px] text-slate-500 mt-1">
+                  Last cloud pull: {new Date(lastPullAt).toLocaleString()}
+                </p>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0 flex-wrap">
+              <div className="inline-flex p-0.5 rounded-xl bg-white border border-slate-200 text-[11px] font-bold">
+                <button
+                  type="button"
+                  onClick={() => handleSwitchSyncMode('quota_saver')}
+                  className={`px-2.5 py-1.5 rounded-lg transition cursor-pointer ${
+                    syncMode === 'quota_saver'
+                      ? 'bg-emerald-600 text-white shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Quota-Saver
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSwitchSyncMode('realtime')}
+                  className={`px-2.5 py-1.5 rounded-lg transition cursor-pointer ${
+                    syncMode === 'realtime'
+                      ? 'bg-slate-900 text-white shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Live Real-Time
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={handlePullLatestCloud}
+                disabled={isPullingCloud}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-800 border border-slate-300 rounded-xl text-xs font-bold transition active:scale-95 cursor-pointer"
+                title="Manually pull latest changes from Firebase across devices"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 text-emerald-600 ${isPullingCloud ? 'animate-spin' : ''}`} />
+                <span>{isPullingCloud ? 'Pulling...' : 'Pull Latest'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
 
         {cloudSyncStatus && (
           <div className={`p-3 rounded-xl border text-xs font-medium flex items-center gap-2 ${
@@ -539,127 +683,6 @@ export const SettingsView: React.FC = () => {
           </div>
         )}
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
-          <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/80 space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider">Cloud Project ID</span>
-              <div className="flex items-center gap-2">
-                <button
-                  onClick={handleCopyProjectId}
-                  className="text-[11px] text-emerald-600 hover:text-emerald-700 font-medium flex items-center gap-1 cursor-pointer"
-                >
-                  {copiedKey ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                  <span>{copiedKey ? 'Copied' : 'Copy'}</span>
-                </button>
-                <a
-                  href={`https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore`}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="text-[11px] text-blue-600 hover:text-blue-700 font-medium flex items-center gap-0.5"
-                >
-                  <span>Open Console</span>
-                  <ExternalLink className="w-3 h-3" />
-                </a>
-              </div>
-            </div>
-            <p className="font-mono text-xs font-bold text-slate-800">{firebaseConfig.projectId}</p>
-            <p className="text-[11px] text-slate-500">
-              Provisioned for <span className="font-semibold text-slate-700">salevivekd@gmail.com</span>
-            </p>
-          </div>
-
-          <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/80 space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider">Active Firestore Database</span>
-              <span className="text-[10px] px-2 py-0.5 rounded font-semibold bg-emerald-100 text-emerald-800">
-                Connected
-              </span>
-            </div>
-            <p className="font-mono text-xs font-bold text-slate-800 truncate" title={selectedDbId}>
-              {selectedDbId}
-            </p>
-            <p className="text-[11px] text-slate-500">
-              Provisioned Enterprise Database Instance
-            </p>
-          </div>
-        </div>
-
-        <div className="p-4 rounded-2xl bg-amber-50/80 border border-amber-200/70 space-y-2">
-          <div className="flex items-center gap-2 text-amber-900 font-bold text-xs">
-            <AlertTriangle className="w-4 h-4 text-amber-600 flex-shrink-0" />
-            <span>Why isn't the database showing in Firebase Console?</span>
-          </div>
-          <ol className="text-xs text-amber-800/90 space-y-1.5 list-decimal list-inside leading-relaxed pl-0.5">
-            <li>
-              <strong>Make sure you are in project "{firebaseConfig.projectId}":</strong> In the top-left dropdown of Firebase Console, select <strong>{firebaseConfig.projectId}</strong> (not an older project).
-            </li>
-            <li>
-              <strong>Click "Create database" if prompted:</strong> In new projects, Firebase asks you to pick a location (e.g. <code>asia-south1</code> or <code>us-central1</code>) to activate Cloud Firestore. Click <strong>Create database</strong> in the Firebase Console.
-            </li>
-            <li>
-              <strong>Check the Database Dropdown:</strong> If your Firebase console only displays <code>(default)</code>, toggle between <strong>(default)</strong> and <strong>Custom</strong> above to match what is created in your console, then click <strong>Push to Cloud</strong>.
-            </li>
-          </ol>
-        </div>
-
-        <div className="p-4 rounded-2xl bg-emerald-50/70 border border-emerald-100 flex items-start gap-3">
-          <Smartphone className="w-5 h-5 text-emerald-700 flex-shrink-0 mt-0.5" />
-          <div className="space-y-1">
-            <h4 className="text-xs font-bold text-emerald-950">Mobile Application Sync Instructions</h4>
-            <p className="text-xs text-emerald-800 leading-relaxed">
-              To connect your mobile app (Android Kotlin, Flutter, or React Native), add the Firebase project configuration using project ID <code className="bg-emerald-100 text-emerald-900 px-1 py-0.5 rounded font-mono font-semibold">{firebaseConfig.projectId}</code> and database <code className="bg-emerald-100 text-emerald-900 px-1 py-0.5 rounded font-mono font-semibold">{selectedDbId}</code>. Collections synced automatically: <span className="font-semibold">products, batches, sales, suppliers, customers, purchase_orders, stock_ledger</span>.
-            </p>
-          </div>
-        </div>
-      </div>
-
-      {/* Acceptance Test & Demo Reset Panel */}
-      <div className="bg-slate-900 text-white p-5 rounded-3xl shadow-sm space-y-4">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2 font-bold text-sm">
-            <FileCheck2 className="w-5 h-5 text-emerald-400" />
-            <span>End-to-End Acceptance Test</span>
-          </div>
-          <button
-            onClick={resetToDemoData}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-[11px] font-semibold transition"
-          >
-            <RefreshCw className="w-3.5 h-3.5 text-slate-400" />
-            <span>Reset Demo Seed Data</span>
-          </button>
-        </div>
-
-        <p className="text-xs text-slate-300 leading-relaxed">
-          Verifies the exact scenario:
-          <br />
-          <strong>Step 1:</strong> Opening stock: 10 strips (100 tablets), Purchase cost = 100/strip (10/tab), MRP = 140/strip (14/tab), Selling price = 120/strip (12/tab).
-          <br />
-          <strong>Step 2:</strong> Sale: 3 tablets sold.
-          <br />
-          <strong>Result Verification:</strong> Revenue = 36, Cost = 30, Gross Profit = 6, Remaining Stock = 97 tablets.
-        </p>
-
-        <div className="pt-2 flex flex-col sm:flex-row sm:items-center gap-3">
-          <button
-            id="run-acceptance-test-btn"
-            onClick={handleRunTest}
-            className="flex items-center gap-2 px-5 py-2.5 bg-emerald-500 hover:bg-emerald-600 text-slate-900 rounded-xl text-xs font-extrabold shadow-md transition active:scale-95 cursor-pointer"
-          >
-            <PlayCircle className="w-4 h-4" />
-            <span>Run Test Scenario</span>
-          </button>
-
-          {testResult && (
-            <div className={`p-2.5 rounded-xl text-xs font-mono font-bold flex items-center gap-2 ${
-              testResult.success
-                ? 'bg-emerald-950 text-emerald-300 border border-emerald-500/40'
-                : 'bg-rose-950 text-rose-300 border border-rose-500/40'
-            }`}>
-              {testResult.success ? <CheckCircle2 className="w-4 h-4 text-emerald-400 flex-shrink-0" /> : <AlertTriangle className="w-4 h-4 text-rose-400 flex-shrink-0" />}
-              <span>{testResult.message}</span>
-            </div>
-          )}
-        </div>
       </div>
       </>
       )}

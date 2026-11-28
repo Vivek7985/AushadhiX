@@ -1,8 +1,7 @@
 import express from 'express';
 import path from 'path';
-import fs from 'fs';
 import { createServer as createViteServer } from 'vite';
-import { initializeDatabase } from './server/db.ts';
+import { ensureDatabaseReady } from './server/db.ts';
 import { apiRouter } from './server/api.ts';
 
 async function startServer() {
@@ -13,9 +12,26 @@ async function startServer() {
   app.use(express.json({ limit: '50mb' }));
   app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
-  // Mount API routes FIRST
-  app.get('/api/health', (req, res) => {
+  // Kick off database initialization immediately without blocking port binding
+  const dbReadyPromise = ensureDatabaseReady()
+    .then(() => {
+      console.log('[Server] PostgreSQL database initialized successfully.');
+    })
+    .catch((dbErr) => {
+      console.error('[Server] Failed to initialize database:', dbErr);
+    });
+
+  // Health endpoint responds immediately for platform readiness/startup checks
+  app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok', engine: 'PostgreSQL 18.3 Relational Database', mode: process.env.NODE_ENV || 'development' });
+  });
+
+  // Ensure API requests wait cleanly until schema & seed initialization finishes
+  app.use('/api/v1', async (_req, _res, next) => {
+    try {
+      await dbReadyPromise;
+    } catch {}
+    next();
   });
 
   app.use('/api/v1', apiRouter);
@@ -38,14 +54,6 @@ async function startServer() {
     res.status(500).json({ error: 'Internal Server Error', message: err?.message || 'Unexpected server error' });
   });
 
-  // Initialize PostgreSQL database schemas, constraints, and seeds
-  try {
-    await initializeDatabase();
-    console.log('[Server] PostgreSQL database initialized successfully.');
-  } catch (dbErr) {
-    console.error('[Server] Failed to initialize database:', dbErr);
-  }
-
   // Vite middleware setup
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
@@ -57,7 +65,7 @@ async function startServer() {
     const distPath = path.join(process.cwd(), 'dist');
     console.log(`[Server] Production mode active. Serving static files from: ${distPath}`);
     app.use(express.static(distPath));
-    app.get('*', (req, res) => {
+    app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

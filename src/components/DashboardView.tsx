@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   TrendingUp,
   Percent,
@@ -25,12 +25,19 @@ import {
   Package,
   Pencil,
   Trash2,
+  CloudUpload,
 } from 'lucide-react';
 import { usePharmacy } from '../context/PharmacyContext';
 import { Sale } from '../types';
 import { ReceiptModal } from './ReceiptModal';
 import { EditInvoiceModal } from './EditInvoiceModal';
 import { ConfirmDeleteInvoiceModal } from './ConfirmDeleteInvoiceModal';
+import { PendingCloudSyncModal } from './PendingCloudSyncModal';
+import {
+  getPendingCloudSalesCount,
+  PENDING_CLOUD_SALES_EVENT,
+} from '../lib/syncQueue';
+import { isFirestoreQuotaExhausted } from '../lib/firebase';
 
 interface DashboardViewProps {
   setActiveTab: (tab: string) => void;
@@ -46,21 +53,56 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const { sales, deleteSale } = usePharmacy();
   const [searchQuery, setSearchQuery] = useState('');
   const [paymentFilter, setPaymentFilter] = useState<'ALL' | 'UPI' | 'Cash' | 'Card'>('ALL');
-  const [orderScope, setOrderScope] = useState<'all' | 'today'>('all');
   const [selectedSaleForReceipt, setSelectedSaleForReceipt] = useState<Sale | null>(null);
   const [selectedSaleForDetails, setSelectedSaleForDetails] = useState<Sale | null>(null);
   const [selectedSaleForEdit, setSelectedSaleForEdit] = useState<Sale | null>(null);
   const [saleToDelete, setSaleToDelete] = useState<Sale | null>(null);
+  const [showCloudSyncModal, setShowCloudSyncModal] = useState(false);
+  const [pendingCloudCount, setPendingCloudCount] = useState<number>(() => getPendingCloudSalesCount());
+  const [quotaExhausted, setQuotaExhausted] = useState<boolean>(() => isFirestoreQuotaExhausted());
 
-  const { localTodayStr, utcTodayStr } = useMemo(() => {
-    const now = new Date();
-    return {
-      localTodayStr: `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`,
-      utcTodayStr: now.toISOString().slice(0, 10),
+  useEffect(() => {
+    const refreshSyncStatus = () => {
+      setPendingCloudCount(getPendingCloudSalesCount());
+      setQuotaExhausted(isFirestoreQuotaExhausted());
+    };
+    window.addEventListener(PENDING_CLOUD_SALES_EVENT, refreshSyncStatus);
+    window.addEventListener('firestore-quota-status', refreshSyncStatus);
+    window.addEventListener('storage', refreshSyncStatus);
+    return () => {
+      window.removeEventListener(PENDING_CLOUD_SALES_EVENT, refreshSyncStatus);
+      window.removeEventListener('firestore-quota-status', refreshSyncStatus);
+      window.removeEventListener('storage', refreshSyncStatus);
     };
   }, []);
 
-  // Filter strictly for Today's Sales Orders (matching local calendar or UTC today)
+  const [timeFilter, setTimeFilter] = useState<'all' | 'today' | 'yesterday' | 'last2days' | 'last7days'>('all');
+
+  const { localTodayStr, utcTodayStr, localYesterdayStr, utcYesterdayStr, dayBeforeYesterdayStr, sevenDaysAgoStr } = useMemo(() => {
+    const now = new Date();
+    const yest = new Date(now);
+    yest.setDate(yest.getDate() - 1);
+    const day2 = new Date(now);
+    day2.setDate(day2.getDate() - 2);
+    const day7 = new Date(now);
+    day7.setDate(day7.getDate() - 7);
+
+    const fmt = (d: Date) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+    return {
+      localTodayStr: fmt(now),
+      utcTodayStr: now.toISOString().slice(0, 10),
+      localYesterdayStr: fmt(yest),
+      utcYesterdayStr: new Date(Date.now() - 86400000).toISOString().slice(0, 10),
+      dayBeforeYesterdayStr: fmt(day2),
+      sevenDaysAgoStr: fmt(day7),
+    };
+  }, []);
+
+  const yesterdayStr = localYesterdayStr;
+
+  // Filter strictly for Today's Sales Orders
   const todaySales = useMemo(() => {
     return sales
       .filter((s) => {
@@ -70,27 +112,87 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       .sort((a, b) => new Date(b.dateTime).getTime() - new Date(a.dateTime).getTime());
   }, [sales, localTodayStr, utcTodayStr]);
 
-  // Key KPI Calculations for Today ONLY
-  const todaySalesRevenue = useMemo(() => {
-    return todaySales.reduce((sum, s) => sum + Number(s.grandTotal ?? s.totalAmount ?? 0), 0);
-  }, [todaySales]);
+  // Filter for Yesterday's Sales Orders (matching local or UTC date)
+  const yesterdaySales = useMemo(() => {
+    return sales
+      .filter((s) => {
+        const d = (s.dateTime || s.createdAt || '').slice(0, 10);
+        return d === localYesterdayStr || d === utcYesterdayStr;
+      })
+      .sort((a, b) => new Date(b.dateTime).getTime() - new Date(a.dateTime).getTime());
+  }, [sales, localYesterdayStr, utcYesterdayStr]);
 
-  const todaySalesCost = useMemo(() => {
-    return todaySales.reduce((sum, s) => sum + Number(s.totalCost ?? 0), 0);
-  }, [todaySales]);
+  // Filter for Last 2 Days Sales (Yesterday & Today or within past 48 hours / >= dayBeforeYesterdayStr)
+  const last2DaysSales = useMemo(() => {
+    return sales
+      .filter((s) => {
+        const d = (s.dateTime || s.createdAt || '').slice(0, 10);
+        return (
+          d === localTodayStr ||
+          d === utcTodayStr ||
+          d === localYesterdayStr ||
+          d === utcYesterdayStr ||
+          d >= dayBeforeYesterdayStr
+        );
+      })
+      .sort((a, b) => new Date(b.dateTime).getTime() - new Date(a.dateTime).getTime());
+  }, [sales, localTodayStr, utcTodayStr, localYesterdayStr, utcYesterdayStr, dayBeforeYesterdayStr]);
 
-  const todaySalesProfit = useMemo(() => {
-    return todaySales.reduce((sum, s) => sum + Number(s.totalProfit ?? s.netProfit ?? 0), 0);
-  }, [todaySales]);
+  // Filter for Last 7 Days Sales
+  const last7DaysSales = useMemo(() => {
+    return sales
+      .filter((s) => {
+        const d = (s.dateTime || s.createdAt || '').slice(0, 10);
+        return d >= sevenDaysAgoStr || d === localTodayStr || d === utcTodayStr;
+      })
+      .sort((a, b) => new Date(b.dateTime).getTime() - new Date(a.dateTime).getTime());
+  }, [sales, sevenDaysAgoStr, localTodayStr, utcTodayStr]);
 
-  const todayProfitMargin = todaySalesRevenue > 0 ? (todaySalesProfit / todaySalesRevenue) * 100 : 0;
-  const todayOrdersCount = todaySales.length;
+  // Find the latest active past date prior to today if yesterday has 0 sales
+  const latestPastDateInfo = useMemo(() => {
+    const pastSales = sales.filter((s) => {
+      const d = (s.dateTime || s.createdAt || '').slice(0, 10);
+      return d !== localTodayStr && d !== utcTodayStr;
+    });
+    if (pastSales.length === 0) return { dateStr: null, formatted: null, sales: [] };
+    const latestDateStr = pastSales[0]?.dateTime?.slice(0, 10) || null;
+    const matchingSales = latestDateStr
+      ? pastSales.filter((s) => (s.dateTime || s.createdAt || '').slice(0, 10) === latestDateStr)
+      : [];
+    let formatted = latestDateStr;
+    try {
+      if (latestDateStr) {
+        formatted = new Date(latestDateStr).toLocaleDateString('en-IN', {
+          day: 'numeric',
+          month: 'short',
+        });
+      }
+    } catch {}
+    return { dateStr: latestDateStr, formatted, sales: matchingSales };
+  }, [sales, localTodayStr, utcTodayStr]);
 
-  const totalItemsSoldToday = useMemo(() => {
-    return todaySales.reduce((total, s) => {
-      return total + s.items.reduce((itemSum, item) => itemSum + (item.quantityInUnit || 1), 0);
-    }, 0);
-  }, [todaySales]);
+  // Selected scope of orders based on user preference (Defaults to 'all' so previous records are never hidden)
+  const scopedOrders = useMemo(() => {
+    if (timeFilter === 'today') return todaySales;
+    if (timeFilter === 'yesterday') {
+      return yesterdaySales.length > 0 ? yesterdaySales : latestPastDateInfo.sales;
+    }
+    if (timeFilter === 'last2days') return last2DaysSales;
+    if (timeFilter === 'last7days') return last7DaysSales;
+    return sales;
+  }, [timeFilter, todaySales, yesterdaySales, latestPastDateInfo.sales, last2DaysSales, last7DaysSales, sales]);
+
+  // Dynamic KPI Calculations based on selected time scope
+  const activeSalesRevenue = useMemo(() => {
+    return scopedOrders.reduce((sum, s) => sum + Number(s.grandTotal ?? s.totalAmount ?? 0), 0);
+  }, [scopedOrders]);
+
+  const activeSalesProfit = useMemo(() => {
+    return scopedOrders.reduce((sum, s) => sum + Number(s.totalProfit ?? s.netProfit ?? 0), 0);
+  }, [scopedOrders]);
+
+  const activeProfit = activeSalesProfit;
+  const activeProfitMargin = activeSalesRevenue > 0 ? (activeProfit / activeSalesRevenue) * 100 : 0;
 
   // Clean, simple payment symbol replacing full text
   const renderPaymentSymbol = (method: string) => {
@@ -125,11 +227,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     );
   };
 
-  // Scoped orders based on filter (All Orders vs Today's Orders)
-  const scopedOrders = useMemo(() => {
-    return orderScope === 'today' ? todaySales : sales;
-  }, [orderScope, todaySales, sales]);
-
   // Filtered Orders for the view
   const displayedOrders = useMemo(() => {
     return scopedOrders.filter((order) => {
@@ -158,17 +255,109 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   return (
     <div className="w-full space-y-5 pb-12">
-      {/* Header with Today's Date & POS Trigger */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-1 border-b border-slate-200">
-        <div className="flex items-center gap-3">
+      {/* Header with Scope Switcher, Today's Date & POS Trigger */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-2 border-b border-slate-200">
+        <div className="flex flex-wrap items-center gap-3">
           <h2 className="text-xl font-bold text-slate-900 tracking-tight">Dashboard</h2>
+
+          {/* Quick Date Scope Switcher Pills */}
+          <div className="inline-flex flex-wrap items-center bg-slate-100 p-1 rounded-xl border border-slate-200 text-xs gap-0.5">
+            <button
+              type="button"
+              onClick={() => setTimeFilter('all')}
+              className={`px-2.5 py-1 rounded-lg font-bold transition cursor-pointer ${
+                timeFilter === 'all'
+                  ? 'bg-white text-emerald-800 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              All Records ({sales.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setTimeFilter('today')}
+              className={`px-2.5 py-1 rounded-lg font-bold transition cursor-pointer ${
+                timeFilter === 'today'
+                  ? 'bg-white text-emerald-800 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Today ({todaySales.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setTimeFilter('yesterday')}
+              className={`px-2.5 py-1 rounded-lg font-bold transition cursor-pointer ${
+                timeFilter === 'yesterday'
+                  ? 'bg-white text-emerald-800 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {yesterdaySales.length > 0
+                ? `Yesterday (${yesterdaySales.length})`
+                : latestPastDateInfo.formatted
+                ? `Yesterday / Latest: ${latestPastDateInfo.formatted} (${latestPastDateInfo.sales.length})`
+                : 'Yesterday (0)'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setTimeFilter('last2days')}
+              className={`px-2.5 py-1 rounded-lg font-bold transition cursor-pointer ${
+                timeFilter === 'last2days'
+                  ? 'bg-white text-emerald-800 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Last 2 Days ({last2DaysSales.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setTimeFilter('last7days')}
+              className={`px-2.5 py-1 rounded-lg font-bold transition cursor-pointer ${
+                timeFilter === 'last7days'
+                  ? 'bg-white text-emerald-800 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Last 7 Days ({last7DaysSales.length})
+            </button>
+          </div>
+
           <button
             id="dashboard-new-sale-btn"
             onClick={onOpenQuickSale}
-            className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition shadow-xs active:scale-95"
+            className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition shadow-xs active:scale-95 cursor-pointer ml-auto sm:ml-0"
           >
             <ShoppingCart className="w-3.5 h-3.5" />
             <span>New Sale (POS)</span>
+          </button>
+
+          <button
+            id="dashboard-cloud-sync-pending-btn"
+            type="button"
+            onClick={() => setShowCloudSyncModal(true)}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-bold border transition active:scale-95 cursor-pointer ${
+              pendingCloudCount > 0 || quotaExhausted
+                ? 'bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-300 shadow-2xs'
+                : 'bg-white hover:bg-slate-50 text-slate-700 border-slate-200 shadow-2xs'
+            }`}
+            title="View pending offline invoices and push to Firebase Cloud"
+          >
+            <CloudUpload
+              className={`w-3.5 h-3.5 shrink-0 ${
+                pendingCloudCount > 0 || quotaExhausted ? 'text-amber-600' : 'text-emerald-600'
+              }`}
+            />
+            <span>Cloud Sync Pending</span>
+            <span
+              className={`px-1.5 py-0.5 rounded-full text-[10px] font-extrabold leading-none ${
+                pendingCloudCount > 0
+                  ? 'bg-amber-600 text-white'
+                  : 'bg-slate-100 text-slate-700'
+              }`}
+            >
+              {pendingCloudCount}
+            </span>
           </button>
         </div>
 
@@ -178,51 +367,86 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
       </div>
 
-      {/* TODAY'S METRICS: Sales Revenue & Sales Profit (Optimized Compact Mobile Tiles) */}
+      <PendingCloudSyncModal
+        isOpen={showCloudSyncModal}
+        onClose={() => setShowCloudSyncModal(false)}
+      />
+
+      {/* METRICS CARDS: Sales Revenue & Sales Profit */}
       <div className="grid grid-cols-2 gap-2 sm:gap-3">
-        {/* 1. Today's Sales Revenue */}
-        <div className="bg-white p-2.5 sm:p-3 rounded-lg sm:rounded-xl border border-slate-200">
+        {/* 1. Sales Revenue */}
+        <div className="bg-white p-2.5 sm:p-3 rounded-lg sm:rounded-xl border border-slate-200 shadow-xs">
           <div className="flex items-center justify-between text-[10px] sm:text-xs text-slate-500 font-medium">
-            <span className="truncate">Sales Revenue</span>
+            <span className="truncate">
+              {timeFilter === 'all'
+                ? 'Total Sales Revenue (All Records)'
+                : timeFilter === 'today'
+                ? "Today's Revenue"
+                : yesterdaySales.length > 0
+                ? "Yesterday's Revenue"
+                : `Latest Past Revenue (${latestPastDateInfo.formatted || 'Past'})`}
+            </span>
             <TrendingUp className="w-3.5 h-3.5 text-emerald-600 flex-shrink-0" />
           </div>
           <div className="mt-0.5 sm:mt-1 text-sm sm:text-base font-bold text-slate-900 tracking-tight truncate">
-            ₹{(todaySalesRevenue ?? 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+            ₹{(activeSalesRevenue ?? 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
           </div>
           <div className="text-[10px] sm:text-[11px] text-emerald-700 font-medium truncate">
-            Gross Collections
+            {scopedOrders.length} {scopedOrders.length === 1 ? 'invoice' : 'invoices'} completed
           </div>
         </div>
 
-        {/* 2. Today's Sales Profit */}
-        <div className="bg-white p-2.5 sm:p-3 rounded-lg sm:rounded-xl border border-slate-200">
+        {/* 2. Sales Profit */}
+        <div className="bg-white p-2.5 sm:p-3 rounded-lg sm:rounded-xl border border-slate-200 shadow-xs">
           <div className="flex items-center justify-between text-[10px] sm:text-xs text-slate-500 font-medium">
-            <span className="truncate">Sales Profit</span>
+            <span className="truncate">
+              {timeFilter === 'all'
+                ? 'Total Profit (All Records)'
+                : timeFilter === 'today'
+                ? "Today's Profit"
+                : yesterdaySales.length > 0
+                ? "Yesterday's Profit"
+                : `Latest Profit (${latestPastDateInfo.formatted || 'Past'})`}
+            </span>
             <Percent className="w-3.5 h-3.5 text-teal-600 flex-shrink-0" />
           </div>
           <div className="mt-0.5 sm:mt-1 text-sm sm:text-base font-bold text-emerald-700 tracking-tight truncate">
-            ₹{(todaySalesProfit ?? 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+            ₹{(activeSalesProfit ?? 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
           </div>
           <div className="text-[10px] sm:text-[11px] text-slate-500 truncate">
-            Margin: <strong className="text-emerald-700 font-semibold">{Number(todayProfitMargin || 0).toFixed(1)}%</strong>
+            Margin: <strong className="text-emerald-700 font-semibold">{Number(activeProfitMargin || 0).toFixed(1)}%</strong>
           </div>
         </div>
       </div>
 
-      {/* TODAY'S SALES ORDERS SECTION */}
-      <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+      {/* SALES ORDERS SECTION */}
+      <div className="bg-white rounded-xl border border-slate-200 overflow-hidden shadow-xs">
         {/* Section Header & Filters */}
         <div className="p-3 sm:p-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <div className="flex items-center gap-2">
               <Receipt className="w-4 h-4 text-emerald-600" />
-              <h3 className="text-sm font-bold text-slate-900">Today's Invoices & Sales</h3>
-              <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-700">
+              <h3 className="text-sm font-bold text-slate-900">
+                {timeFilter === 'all'
+                  ? 'All Invoices & Sales Records'
+                  : timeFilter === 'today'
+                  ? "Today's Invoices & Sales"
+                  : yesterdaySales.length > 0
+                  ? "Yesterday's Invoices"
+                  : `Latest Past Invoices (${latestPastDateInfo.formatted || 'Recorded'})`}
+              </h3>
+              <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200">
                 {displayedOrders.length} {displayedOrders.length === 1 ? 'order' : 'orders'}
               </span>
             </div>
             <div className="text-xs text-slate-500 mt-0.5">
-              Live invoice stream • Clean mobile card layout
+              {timeFilter === 'all'
+                ? `Showing all ${sales.length} verified invoices across all dates • Complete historical stream`
+                : timeFilter === 'today'
+                ? `Showing sales recorded on ${formattedToday}`
+                : yesterdaySales.length > 0
+                ? `Showing sales recorded yesterday (${yesterdayStr})`
+                : `No sales recorded on calendar date ${yesterdayStr}. Showing ${latestPastDateInfo.sales.length} invoices from latest active day (${latestPastDateInfo.formatted})`}
             </div>
           </div>
 
@@ -249,33 +473,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center justify-between sm:justify-start gap-2">
-              {/* Order Scope Filter (All vs Today) */}
-              <div className="flex items-center border border-slate-200 rounded-lg p-0.5 bg-slate-100 text-xs shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setOrderScope('all')}
-                  className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
-                    orderScope === 'all'
-                      ? 'bg-white text-emerald-800 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                  title="Show all recorded invoices (newest first)"
-                >
-                  All Invoices ({sales.length})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setOrderScope('today')}
-                  className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
-                    orderScope === 'today'
-                      ? 'bg-white text-emerald-800 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                  title="Show today's sales only"
-                >
-                  Today's Bills ({todaySales.length})
-                </button>
-              </div>
+              {/* Quick Link to Sales & Insights for All Invoices */}
+              <button
+                type="button"
+                onClick={() => setActiveTab('insights')}
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-emerald-50 hover:border-emerald-300 text-slate-700 hover:text-emerald-800 text-[11px] font-semibold transition cursor-pointer shrink-0"
+                title="View all recorded past invoices in Sales & Insights"
+              >
+                <span>All Invoices in Sales & Insights</span>
+                <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
+              </button>
 
               {/* Payment Filter Buttons */}
               <div className="flex flex-wrap items-center border border-slate-200 rounded-lg p-0.5 bg-slate-50 text-xs">
@@ -303,22 +510,38 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <Receipt className="w-10 h-10 text-slate-300 mx-auto mb-3" />
             <div className="text-sm font-semibold text-slate-800">
               {scopedOrders.length === 0
-                ? (orderScope === 'today' ? "No sales orders recorded today yet" : "No sales orders recorded yet")
-                : "No orders match your filter"}
+                ? (timeFilter === 'today'
+                    ? `No sales orders recorded today yet (${new Date().toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })})`
+                    : `No sales orders recorded for this period`)
+                : "No orders match your search or filter"}
             </div>
             <p className="text-xs text-slate-500 max-w-sm mx-auto mt-1">
               {scopedOrders.length === 0
-                ? "Generate your customer bill or invoice through the POS checkout terminal."
+                ? (sales.length > 0
+                    ? `All ${sales.length} historical invoices from previous days are saved and ready.`
+                    : "Generate your customer bill or invoice through the POS checkout terminal.")
                 : "Try clearing your search query or switching payment mode filter."}
             </p>
             {scopedOrders.length === 0 && (
-              <button
-                onClick={onOpenQuickSale}
-                className="mt-4 inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition shadow-xs"
-              >
-                <ShoppingCart className="w-4 h-4" />
-                <span>Create Sale (POS)</span>
-              </button>
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                {sales.length > 0 && timeFilter !== 'all' && (
+                  <button
+                    type="button"
+                    onClick={() => setTimeFilter('all')}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition shadow-xs cursor-pointer"
+                  >
+                    <Receipt className="w-4 h-4" />
+                    <span>Show All Previous Records ({sales.length})</span>
+                  </button>
+                )}
+                <button
+                  onClick={onOpenQuickSale}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold transition cursor-pointer"
+                >
+                  <ShoppingCart className="w-4 h-4 text-emerald-600" />
+                  <span>New Sale (POS)</span>
+                </button>
+              </div>
             )}
           </div>
         ) : (
@@ -441,14 +664,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <div className="p-3 bg-slate-50/80 border-t border-slate-200 flex flex-col sm:flex-row items-center justify-between text-xs text-slate-500 gap-2">
             <div>
               Showing <strong className="text-slate-800">{displayedOrders.length}</strong> of{' '}
-              <strong className="text-slate-800">{scopedOrders.length}</strong> {orderScope === 'today' ? 'orders today' : 'total orders'}
+              <strong className="text-slate-800">{scopedOrders.length}</strong> orders ({timeFilter === 'all' ? 'All Previous Records' : timeFilter === 'today' ? 'Today' : 'Yesterday'}) •{' '}
+              <button
+                type="button"
+                onClick={() => setActiveTab('insights')}
+                className="text-emerald-700 hover:text-emerald-800 font-semibold underline underline-offset-2 cursor-pointer"
+              >
+                View in Sales & Insights
+              </button>
             </div>
             <div className="flex items-center gap-4 text-slate-700">
               <span>
-                Today's Total: <strong className="text-slate-900">₹{Number(todaySalesRevenue || 0).toFixed(2)}</strong>
+                Total: <strong className="text-slate-900">₹{Number(activeSalesRevenue || 0).toFixed(2)}</strong>
               </span>
               <span>
-                Today's Profit: <strong className="text-emerald-700">+₹{Number(todaySalesProfit || 0).toFixed(2)}</strong>
+                Profit: <strong className="text-emerald-700">+₹{Number(activeSalesProfit || 0).toFixed(2)}</strong>
               </span>
             </div>
           </div>

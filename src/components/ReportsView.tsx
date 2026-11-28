@@ -15,6 +15,8 @@ import {
   X,
   Pencil,
   Trash2,
+  Plus,
+  ShoppingCart,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -35,29 +37,129 @@ import { Sale } from '../types';
 import { EditInvoiceModal } from './EditInvoiceModal';
 import { ConfirmDeleteInvoiceModal } from './ConfirmDeleteInvoiceModal';
 
-export const ReportsView: React.FC = () => {
+interface ReportsViewProps {
+  onNavigateToPOS?: () => void;
+}
+
+export const ReportsView: React.FC<ReportsViewProps> = ({ onNavigateToPOS }) => {
   const { sales, batches, ledger, products, deleteSale } = usePharmacy();
   const now = new Date();
   const todayStr = now.toISOString().slice(0, 10);
-  const startOfMonthStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
+  const earliestDateStr = sales.length > 0
+    ? [...sales].sort((a, b) => (a.dateTime || '').localeCompare(b.dateTime || ''))[0]?.dateTime?.slice(0, 10) || '2026-08-01'
+    : '2026-08-01';
 
-  const [startDate, setStartDate] = useState<string>(startOfMonthStr);
+  const [startDate, setStartDate] = useState<string>(earliestDateStr);
   const [endDate, setEndDate] = useState<string>(todayStr);
   const [inspectingSale, setInspectingSale] = useState<any | null>(null);
   const [editingSale, setEditingSale] = useState<Sale | null>(null);
   const [saleToDelete, setSaleToDelete] = useState<Sale | null>(null);
 
+  const setPresetRange = (preset: 'today' | 'yesterday' | 'last2days' | 'last7days' | 'thisMonth' | 'lastMonth' | 'all') => {
+    const dNow = new Date();
+    const fmt = (d: Date) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    const today = fmt(dNow);
+
+    if (preset === 'today') {
+      setStartDate(today);
+      setEndDate(today);
+    } else if (preset === 'yesterday') {
+      const y = new Date(dNow);
+      y.setDate(y.getDate() - 1);
+      const yStr = fmt(y);
+      setStartDate(yStr);
+      setEndDate(yStr);
+    } else if (preset === 'last2days') {
+      const d2 = new Date(dNow);
+      d2.setDate(d2.getDate() - 1);
+      setStartDate(fmt(d2));
+      setEndDate(today);
+    } else if (preset === 'last7days') {
+      const d7 = new Date(dNow);
+      d7.setDate(d7.getDate() - 6);
+      setStartDate(fmt(d7));
+      setEndDate(today);
+    } else if (preset === 'thisMonth') {
+      const firstDay = `${dNow.getFullYear()}-${String(dNow.getMonth() + 1).padStart(2, '0')}-01`;
+      setStartDate(firstDay);
+      setEndDate(today);
+    } else if (preset === 'lastMonth') {
+      const firstLast = new Date(dNow.getFullYear(), dNow.getMonth() - 1, 1);
+      const lastLast = new Date(dNow.getFullYear(), dNow.getMonth(), 0);
+      setStartDate(fmt(firstLast));
+      setEndDate(fmt(lastLast));
+    } else if (preset === 'all') {
+      setStartDate(earliestDateStr);
+      setEndDate(today);
+    }
+  };
+
+  // Accurate per-sale revenue/cost/profit helper (falls back to line items when header profit/cost is 0)
+  const getSaleMetrics = (s: any) => {
+    const grandTotal = Number(s.grandTotal ?? s.totalAmount ?? 0) || 0;
+    let cost = Number(s.totalCost ?? 0) || 0;
+    let profit = Number(s.totalProfit ?? s.netProfit ?? 0) || 0;
+    const items = Array.isArray(s.items) ? s.items : [];
+    if ((profit === 0 || cost === 0) && items.length > 0) {
+      let itemProfit = 0;
+      let itemCost = 0;
+      for (const it of items) {
+        itemProfit += Number(it.profitAmount ?? it.itemProfit ?? it.profit ?? 0) || 0;
+        itemCost += Number(it.totalCost ?? 0) || 0;
+      }
+      if (profit === 0 && itemProfit !== 0) profit = itemProfit;
+      if (cost === 0 && itemCost > 0) cost = itemCost;
+    }
+    if (profit === 0 && cost > 0 && grandTotal > 0) {
+      profit = grandTotal - cost;
+    }
+    if (cost === 0 && profit !== 0 && grandTotal > 0) {
+      cost = Math.max(0, grandTotal - profit);
+    }
+    return { grandTotal, cost, profit };
+  };
+
   // Filter sales based on selected start & end date
   const filteredSales = sales.filter((s) => {
-    const saleDate = s.dateTime.slice(0, 10);
+    const saleDate = (s.dateTime || '').slice(0, 10);
     return saleDate >= startDate && saleDate <= endDate;
   });
 
+  // Current Month & Last Month summaries across all loaded sales
+  const currentMonthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  const lastMonthDate = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+  const lastMonthKey = `${lastMonthDate.getFullYear()}-${String(lastMonthDate.getMonth() + 1).padStart(2, '0')}`;
+
+  const summarizeSales = (list: Sale[]) => {
+    let revenue = 0;
+    let cost = 0;
+    let profit = 0;
+    for (const s of list) {
+      const m = getSaleMetrics(s);
+      revenue += m.grandTotal;
+      cost += m.cost;
+      profit += m.profit;
+    }
+    return {
+      count: list.length,
+      revenue,
+      cost,
+      profit,
+      margin: revenue > 0 ? (profit / revenue) * 100 : 0,
+    };
+  };
+
+  const currentMonthSummary = summarizeSales(sales.filter((s) => (s.dateTime || '').slice(0, 7) === currentMonthKey));
+  const lastMonthSummary = summarizeSales(sales.filter((s) => (s.dateTime || '').slice(0, 7) === lastMonthKey));
+  const allTimeSummary = summarizeSales(sales);
+
   // Aggregates for filtered range
-  const totalRevenue = filteredSales.reduce((sum, s) => sum + Number(s.grandTotal ?? s.totalAmount ?? 0), 0);
-  const totalCost = filteredSales.reduce((sum, s) => sum + Number(s.totalCost ?? 0), 0);
-  const totalProfit = filteredSales.reduce((sum, s) => sum + Number(s.totalProfit ?? s.netProfit ?? 0), 0);
-  const overallMargin = totalRevenue > 0 ? (totalProfit / totalRevenue) * 100 : 0;
+  const filteredAgg = summarizeSales(filteredSales);
+  const totalRevenue = filteredAgg.revenue;
+  const totalCost = filteredAgg.cost;
+  const totalProfit = filteredAgg.profit;
+  const overallMargin = filteredAgg.margin;
   const averageTicket = filteredSales.length > 0 ? totalRevenue / filteredSales.length : 0;
 
   // Valuation
@@ -73,7 +175,7 @@ export const ReportsView: React.FC = () => {
   // Sales by product in selected range
   const productSalesMap: Record<string, { name: string; revenue: number; profit: number; units: number }> = {};
   filteredSales.forEach((s) => {
-    s.items.forEach((it) => {
+    (s.items || []).forEach((it) => {
       if (!productSalesMap[it.productName]) {
         productSalesMap[it.productName] = { name: it.productName, revenue: 0, profit: 0, units: 0 };
       }
@@ -96,44 +198,121 @@ export const ReportsView: React.FC = () => {
 
   const COLORS = ['#10b981', '#06b6d4', '#6366f1', '#f59e0b'];
 
-  const handleExportCSV = () => {
-    const csvContent = [
-      ['Invoice No', 'Date', 'Customer', 'Doctor', 'Subtotal', 'Tax', 'Grand Total', 'Batch Cost', 'Gross Profit', 'Margin %', 'Payment'],
-      ...filteredSales.map((s) => {
-        const sGrandTotal = Number(s.grandTotal ?? s.totalAmount ?? 0);
-        const sTotalCost = Number(s.totalCost ?? 0);
-        const sTotalProfit = Number(s.totalProfit ?? s.netProfit ?? (sGrandTotal - sTotalCost));
-        const sMargin = sGrandTotal > 0 ? (sTotalProfit / sGrandTotal) * 100 : 0;
-        return [
-          s.invoiceNumber,
-          s.dateTime,
-          s.customerName,
-          s.doctorName || 'N/A',
-          Number(s.subtotal ?? sGrandTotal).toFixed(2),
-          Number(s.taxAmount ?? 0).toFixed(2),
-          Number(sGrandTotal || 0).toFixed(2),
-          Number(sTotalCost || 0).toFixed(2),
-          Number(sTotalProfit || 0).toFixed(2),
-          Number(sMargin || 0).toFixed(1),
-          s.paymentMethod,
-        ];
-      }),
-    ]
-      .map((e) => e.join(','))
-      .join('\n');
+  const csvEscape = (v: any) => {
+    const str = String(v ?? '');
+    return /[",\n\r]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
+  };
 
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+  const downloadSalesCSV = (list: any[], filename: string) => {
+    const header = [
+      'Invoice No', 'Sale ID', 'DateTime', 'Month', 'Customer', 'Phone', 'Doctor',
+      'Items Count', 'Items Detail', 'Subtotal', 'Discount', 'Tax',
+      'Grand Total', 'Batch Cost', 'Gross Profit', 'Margin %', 'Payment'
+    ];
+    const rows = [
+      header.map(csvEscape).join(','),
+      ...list.map((s) => {
+        const { grandTotal: sGrandTotal, cost: sTotalCost, profit: sTotalProfit } = getSaleMetrics(s);
+        const sMargin = sGrandTotal > 0 ? (sTotalProfit / sGrandTotal) * 100 : 0;
+        const dt = String(s.dateTime || s.createdAt || '');
+        const items = Array.isArray(s.items) ? s.items : [];
+        const itemsDetail = items
+          .map((it: any) => `${it.productName || 'Item'} (${it.quantityInUnit ?? it.quantity ?? 1} ${it.unitName || it.packagingUnit || 'Unit'})`)
+          .join(' | ');
+        return [
+          s.invoiceNumber || '',
+          s.id || '',
+          dt,
+          dt.slice(0, 7),
+          s.customerName || 'Walk-in Customer',
+          s.customerPhone || '',
+          s.doctorName || 'N/A',
+          items.length,
+          itemsDetail,
+          Number(s.subtotal ?? sGrandTotal).toFixed(2),
+          Number(s.discountAmount ?? 0).toFixed(2),
+          Number(s.taxAmount ?? 0).toFixed(2),
+          sGrandTotal.toFixed(2),
+          sTotalCost.toFixed(2),
+          sTotalProfit.toFixed(2),
+          sMargin.toFixed(1),
+          s.paymentMethod || 'Cash',
+        ].map(csvEscape).join(',');
+      }),
+    ].join('\n');
+
+    const blob = new Blob(['\uFEFF' + rows], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.setAttribute('href', url);
-    link.setAttribute('download', `AushadhiX_Sales_Report_${startDate}_to_${endDate}.csv`);
+    link.setAttribute('download', filename);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleExportCSV = () => {
+    downloadSalesCSV(filteredSales, `AushadhiX_Sales_Report_${startDate}_to_${endDate}.csv`);
+  };
+
+  const handleExportAllRawCSV = async () => {
+    const merged = new Map<string, any>();
+    const addList = (arr: any[]) => {
+      for (const s of arr || []) {
+        if (!s) continue;
+        const key = s.id || s.invoiceNumber;
+        if (!key) continue;
+        const prev = merged.get(key);
+        if (!prev) {
+          merged.set(key, s);
+        } else {
+          const prevItems = Array.isArray(prev.items) ? prev.items : [];
+          const nextItems = Array.isArray(s.items) ? s.items : [];
+          const bestItems = nextItems.length >= prevItems.length ? nextItems : prevItems;
+          const prevM = getSaleMetrics(prev);
+          const nextM = getSaleMetrics(s);
+          const bestProfit = nextM.profit !== 0 ? nextM.profit : prevM.profit;
+          const bestCost = nextM.cost !== 0 ? nextM.cost : prevM.cost;
+          merged.set(key, {
+            ...prev,
+            ...s,
+            items: bestItems,
+            totalProfit: bestProfit,
+            netProfit: bestProfit,
+            totalCost: bestCost,
+          });
+        }
+      }
+    };
+    // 1. Live React state (includes Firestore cache & current session)
+    addList(sales);
+    // 2. Raw localStorage & pending queue (includes any records not shown by filters)
+    try {
+      const ls = JSON.parse(localStorage.getItem('aushadhix_sales') || '[]');
+      if (Array.isArray(ls)) addList(ls);
+      const pq = JSON.parse(localStorage.getItem('aushadhix_pending_sales_queue') || '[]');
+      if (Array.isArray(pq)) addList(pq);
+      const pcq = JSON.parse(localStorage.getItem('aushadhix_pending_firestore_sales') || '[]');
+      if (Array.isArray(pcq)) addList(pcq.map((e: any) => e?.sale).filter(Boolean));
+    } catch {}
+    // 3. Backend PostgreSQL database
+    try {
+      const res = await fetch('/api/v1/bootstrap');
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data?.sales)) addList(data.sales);
+      }
+    } catch {}
+
+    const allSorted = Array.from(merged.values()).sort((a, b) =>
+      String(b.dateTime || b.createdAt || '').localeCompare(String(a.dateTime || a.createdAt || ''))
+    );
+    downloadSalesCSV(allSorted, `AushadhiX_ALL_Sales_Complete_${todayStr}.csv`);
   };
 
   return (
-    <div className="w-full space-y-5 pb-12">
+    <div id="printable-report" className="w-full space-y-5 pb-12">
       {/* Header */}
       <div className="bg-white p-4 rounded-2xl border border-slate-200/90 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
@@ -141,7 +320,53 @@ export const ReportsView: React.FC = () => {
           <p className="text-xs text-slate-500 mt-0.5">Filter financial breakdown and realized margins by date range</p>
         </div>
 
-        <div className="flex items-center gap-2 flex-wrap">
+        <div className="no-print flex flex-col sm:flex-row items-start sm:items-center gap-2 flex-wrap">
+          {/* Quick Date Presets */}
+          <div className="inline-flex flex-wrap items-center bg-slate-100 p-1 rounded-xl border border-slate-200 text-xs gap-1">
+            <button
+              type="button"
+              onClick={() => setPresetRange('today')}
+              className="px-2.5 py-1 rounded-lg font-semibold bg-white text-slate-700 hover:text-emerald-700 shadow-2xs transition cursor-pointer"
+            >
+              Today
+            </button>
+            <button
+              type="button"
+              onClick={() => setPresetRange('yesterday')}
+              className="px-2.5 py-1 rounded-lg font-semibold bg-white text-slate-700 hover:text-emerald-700 shadow-2xs transition cursor-pointer"
+            >
+              Yesterday
+            </button>
+            <button
+              type="button"
+              onClick={() => setPresetRange('last2days')}
+              className="px-2.5 py-1 rounded-lg font-semibold bg-white text-slate-700 hover:text-emerald-700 shadow-2xs transition cursor-pointer"
+            >
+              Last 2 Days
+            </button>
+            <button
+              type="button"
+              onClick={() => setPresetRange('thisMonth')}
+              className="px-2.5 py-1 rounded-lg font-bold bg-emerald-600 text-white shadow-xs transition cursor-pointer"
+            >
+              This Month
+            </button>
+            <button
+              type="button"
+              onClick={() => setPresetRange('lastMonth')}
+              className="px-2.5 py-1 rounded-lg font-semibold bg-white text-slate-700 hover:text-emerald-700 shadow-2xs transition cursor-pointer"
+            >
+              Last Month
+            </button>
+            <button
+              type="button"
+              onClick={() => setPresetRange('all')}
+              className="px-2.5 py-1 rounded-lg font-semibold bg-white text-slate-700 hover:text-emerald-700 shadow-2xs transition cursor-pointer"
+            >
+              All Time
+            </button>
+          </div>
+
           <div className="flex items-center gap-1.5 bg-slate-50 p-1 rounded-xl border border-slate-200 text-xs">
             <div className="flex items-center gap-1 bg-white px-2 py-1 rounded-lg border border-slate-200">
               <span className="text-[10px] font-bold text-slate-400">From:</span>
@@ -164,20 +389,94 @@ export const ReportsView: React.FC = () => {
             </div>
           </div>
 
+          {onNavigateToPOS && (
+            <button
+              id="reports-add-sale-entry-btn"
+              onClick={onNavigateToPOS}
+              className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow-xs active:scale-95 transition cursor-pointer"
+              title="Record a new sales entry / bill in POS"
+            >
+              <ShoppingCart className="w-3.5 h-3.5" />
+              <span>+ Add Sells Entry</span>
+            </button>
+          )}
+
           <button
             onClick={handleExportCSV}
             className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition cursor-pointer"
           >
             <Download className="w-3.5 h-3.5 text-emerald-600" />
-            <span>Export CSV</span>
+            <span>Export Range CSV</span>
+          </button>
+          <button
+            onClick={handleExportAllRawCSV}
+            className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-xs font-bold transition cursor-pointer"
+            title="Download all invoices from UI, local cache, and PostgreSQL"
+          >
+            <Download className="w-3.5 h-3.5 text-emerald-700" />
+            <span>Export ALL Data CSV</span>
           </button>
           <button
             onClick={() => window.print()}
             className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition cursor-pointer"
           >
             <Printer className="w-3.5 h-3.5" />
-            <span>Print Report</span>
+            <span>Print / Save PDF</span>
           </button>
+        </div>
+      </div>
+
+      {/* Monthly Sales & Profit Comparison (Current Month vs Last Month vs All Time) */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <div className="bg-white p-3.5 rounded-2xl border border-emerald-200/80 shadow-xs">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-700">Current Month ({currentMonthKey})</span>
+            <span className="text-[11px] font-semibold text-slate-500">{currentMonthSummary.count} bills</span>
+          </div>
+          <div className="mt-1.5 flex items-baseline justify-between">
+            <div>
+              <div className="text-[10px] text-slate-400">Total Sales</div>
+              <div className="text-base font-bold text-slate-900 tabular-nums">₹{currentMonthSummary.revenue.toFixed(2)}</div>
+            </div>
+            <div className="text-right">
+              <div className="text-[10px] text-emerald-600">Net Profit ({currentMonthSummary.margin.toFixed(1)}%)</div>
+              <div className="text-base font-bold text-emerald-700 tabular-nums">₹{currentMonthSummary.profit.toFixed(2)}</div>
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-xs">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-600">Last Month ({lastMonthKey})</span>
+            <span className="text-[11px] font-semibold text-slate-500">{lastMonthSummary.count} bills</span>
+          </div>
+          <div className="mt-1.5 flex items-baseline justify-between">
+            <div>
+              <div className="text-[10px] text-slate-400">Total Sales</div>
+              <div className="text-base font-bold text-slate-900 tabular-nums">₹{lastMonthSummary.revenue.toFixed(2)}</div>
+            </div>
+            <div className="text-right">
+              <div className="text-[10px] text-emerald-600">Net Profit ({lastMonthSummary.margin.toFixed(1)}%)</div>
+              <div className="text-base font-bold text-emerald-700 tabular-nums">₹{lastMonthSummary.profit.toFixed(2)}</div>
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-xs">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-600">All Loaded Records</span>
+            <span className="text-[11px] font-semibold text-slate-500">{allTimeSummary.count} bills</span>
+          </div>
+          <div className="mt-1.5 flex items-baseline justify-between">
+            <div>
+              <div className="text-[10px] text-slate-400">Total Sales</div>
+              <div className="text-base font-bold text-slate-900 tabular-nums">₹{allTimeSummary.revenue.toFixed(2)}</div>
+            </div>
+            <div className="text-right">
+              <div className="text-[10px] text-emerald-600">Net Profit ({allTimeSummary.margin.toFixed(1)}%)</div>
+              <div className="text-base font-bold text-emerald-700 tabular-nums">₹{allTimeSummary.profit.toFixed(2)}</div>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -186,7 +485,7 @@ export const ReportsView: React.FC = () => {
         <div className="bg-white p-2.5 sm:p-3 rounded-xl border border-slate-200 shadow-xs">
           <div className="text-[10px] sm:text-[11px] font-bold text-slate-500 truncate">Gross Sales Revenue</div>
           <div className="mt-0.5 text-xs sm:text-base font-bold text-slate-900 truncate">₹{Number(totalRevenue || 0).toFixed(2)}</div>
-          <div className="text-[9px] sm:text-[10px] text-slate-400 mt-0.5 truncate">Across {sales.length} orders</div>
+          <div className="text-[9px] sm:text-[10px] text-slate-400 mt-0.5 truncate">Across {filteredSales.length} orders</div>
         </div>
 
         <div className="bg-white p-2.5 sm:p-3 rounded-xl border border-slate-200 shadow-xs">
@@ -295,9 +594,7 @@ export const ReportsView: React.FC = () => {
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
             {sales.map((sale) => {
-              const sGrandTotal = Number(sale.grandTotal ?? sale.totalAmount ?? 0);
-              const sTotalCost = Number(sale.totalCost ?? 0);
-              const sTotalProfit = Number(sale.totalProfit ?? sale.netProfit ?? (sGrandTotal - sTotalCost));
+              const { grandTotal: sGrandTotal, cost: sTotalCost, profit: sTotalProfit } = getSaleMetrics(sale);
               const sMargin = sGrandTotal > 0 ? (sTotalProfit / sGrandTotal) * 100 : 0;
               const primaryItemNames = sale.items?.slice(0, 2).map((it) => it.productName) || [];
               const extraCount = (sale.items?.length || 0) - primaryItemNames.length;
@@ -478,9 +775,13 @@ export const ReportsView: React.FC = () => {
                 <h4 className="font-bold text-xs text-slate-900 mb-2">Prescribed Items & Batch Margins</h4>
                 <div className="space-y-1.5">
                   {inspectingSale.items?.map((it: any, i: number) => {
-                    const itCost = Number(it.costAmount ?? (it.purchaseCostPerBaseUnit * (it.totalBaseQuantity || it.quantityInUnit)) ?? 0);
-                    const itTotal = Number(it.netAmount ?? it.totalAmount ?? 0);
-                    const itProfit = Number(it.profitAmount ?? (itTotal - itCost) ?? 0);
+                    const itTotal = Number(it.netAmount ?? it.totalAmount ?? 0) || 0;
+                    const itCost = Number(
+                      it.totalCost ??
+                      it.costAmount ??
+                      ((Number(it.costPerBaseUnit ?? it.purchaseCostPerBaseUnit ?? 0) || 0) * (Number(it.totalBaseQuantity ?? it.quantityInUnit ?? 1) || 1))
+                    ) || 0;
+                    const itProfit = Number(it.profitAmount ?? it.itemProfit ?? it.profit ?? (itTotal - itCost)) || 0;
 
                     return (
                       <div key={i} className="bg-slate-50 p-2.5 rounded-xl border border-slate-100 flex items-center justify-between gap-2">
@@ -503,32 +804,37 @@ export const ReportsView: React.FC = () => {
               </div>
 
               {/* Financial Totals */}
-              <div className="bg-slate-50/80 p-3 rounded-2xl border border-slate-100 grid grid-cols-2 gap-2 text-xs">
-                <div>
-                  <span className="text-slate-400 text-[10px] block font-bold uppercase">Subtotal</span>
-                  <span className="font-semibold text-slate-800">
-                    ₹{Number(inspectingSale.subtotal ?? inspectingSale.grandTotal ?? 0).toFixed(2)}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-slate-400 text-[10px] block font-bold uppercase">Tax (GST)</span>
-                  <span className="font-semibold text-slate-800">
-                    ₹{Number(inspectingSale.taxAmount ?? 0).toFixed(2)}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-slate-400 text-[10px] block font-bold uppercase">Batch Cost</span>
-                  <span className="font-semibold text-slate-800">
-                    ₹{Number(inspectingSale.totalCost ?? 0).toFixed(2)}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-slate-400 text-[10px] block font-bold uppercase">Net Profit</span>
-                  <span className="font-extrabold text-emerald-700 text-sm">
-                    ₹{Number(inspectingSale.totalProfit ?? (Number(inspectingSale.grandTotal ?? 0) - Number(inspectingSale.totalCost ?? 0))).toFixed(2)}
-                  </span>
-                </div>
-              </div>
+              {(() => {
+                const m = getSaleMetrics(inspectingSale);
+                return (
+                  <div className="bg-slate-50/80 p-3 rounded-2xl border border-slate-100 grid grid-cols-2 gap-2 text-xs">
+                    <div>
+                      <span className="text-slate-400 text-[10px] block font-bold uppercase">Subtotal</span>
+                      <span className="font-semibold text-slate-800">
+                        ₹{Number(inspectingSale.subtotal ?? m.grandTotal).toFixed(2)}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 text-[10px] block font-bold uppercase">Tax (GST)</span>
+                      <span className="font-semibold text-slate-800">
+                        ₹{Number(inspectingSale.taxAmount ?? 0).toFixed(2)}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 text-[10px] block font-bold uppercase">Batch Cost</span>
+                      <span className="font-semibold text-slate-800">
+                        ₹{m.cost.toFixed(2)}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 text-[10px] block font-bold uppercase">Net Profit</span>
+                      <span className="font-extrabold text-emerald-700 text-sm">
+                        ₹{m.profit.toFixed(2)}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })()}
 
               <div className="pt-2 flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">

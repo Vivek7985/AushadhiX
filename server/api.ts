@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { GoogleGenAI, Type } from '@google/genai';
-import { pg, initializeDatabase } from './db.ts';
+import { pg, initializeDatabase, syncSalesFromFirestoreOnStartup } from './db.ts';
 import {
   createSaleTransaction,
   cancelSaleTransaction,
@@ -32,69 +32,7 @@ apiRouter.get('/bootstrap', async (req, res) => {
     const compositionsRes = await pg.query('SELECT * FROM product_compositions ORDER BY is_primary DESC');
     const unitsRes = await pg.query('SELECT * FROM product_unit_conversions ORDER BY level ASC');
 
-    const products = productsRes.rows.map((p) => {
-      const pComps = compositionsRes.rows
-        .filter((c) => c.product_id === p.id)
-        .map((c) => ({
-          id: c.id,
-          activeIngredient: c.active_ingredient,
-          strength: c.strength,
-          isPrimary: c.is_primary,
-          ingredient: c.active_ingredient, // type compatibility
-        }));
-
-      const pUnits = unitsRes.rows
-        .filter((u) => u.product_id === p.id)
-        .map((u) => ({
-          id: u.id,
-          level: Number(u.level),
-          unitName: u.unit_name,
-          name: u.unit_name, // type compatibility
-          shortCode: u.unit_name.slice(0, 4).toUpperCase(),
-          conversionFactor: Number(u.conversion_factor),
-          multiplierToBase: Number(u.conversion_factor), // type compatibility
-          isBaseUnit: Boolean(u.is_base_unit),
-          isDefaultSellingUnit: Boolean(u.is_default_selling_unit),
-        }));
-
-      const baseUnitName = pUnits.find((u) => u.isBaseUnit)?.name || pUnits[0]?.name || 'Tablet';
-      const categoryObj = categoriesRes.rows.find((cat) => cat.id === p.category_id);
-
-      return {
-        id: p.id,
-        name: p.name,
-        brand: p.brand,
-        manufacturer: p.brand,
-        genericName: p.generic_name,
-        categoryId: p.category_id,
-        category: categoryObj ? categoryObj.name : 'Medicines',
-        dosageForm: p.dosage_form,
-        schedule: p.schedule,
-        prescriptionRequired: Boolean(p.prescription_required),
-        requiresPrescription: Boolean(p.prescription_required),
-        storageCondition: p.storage_condition,
-        minStockLevel: Number(p.min_stock_level),
-        minStockBaseUnits: Number(p.min_stock_level),
-        maxStockLevel: Number(p.max_stock_level),
-        maxStockBaseUnits: Number(p.max_stock_level),
-        reorderPoint: Number(p.reorder_point),
-        reorderLevelBaseUnits: Number(p.reorder_point),
-        imageUrl: p.image_url,
-        image: p.image_url,
-        barcode: p.barcode,
-        sku: p.id,
-        productCode: p.barcode || p.id,
-        baseUnit: baseUnitName,
-        units: pUnits,
-        packagingUnits: pUnits,
-        compositions: pComps,
-        composition: pComps.map((c) => `${c.activeIngredient} ${c.strength}`).join(' + '),
-        isActive: true,
-        gstPercent: 12,
-      };
-    });
-
-    // 5. Batches (active non-deleted only)
+    // 4. Batches (active non-deleted only)
     const batchesRes = await pg.query(`
       SELECT b.*, p.name as product_name, s.name as supplier_name
       FROM product_batches b
@@ -132,6 +70,115 @@ apiRouter.get('/bootstrap', async (req, res) => {
       notes: b.notes || '',
       createdAt: b.created_at,
     }));
+
+    // 5. Products with Units, Compositions, and Real Batch Pricing
+    const products = productsRes.rows.map((p) => {
+      const pComps = compositionsRes.rows
+        .filter((c) => c.product_id === p.id)
+        .map((c) => ({
+          id: c.id,
+          activeIngredient: c.active_ingredient,
+          strength: c.strength,
+          isPrimary: c.is_primary,
+          ingredient: c.active_ingredient,
+        }));
+
+      // Match product's active batch to derive real prices
+      const productBatch = batches.find((b) => b.productId === p.id && b.availableBaseQuantity > 0) ||
+                           batches.find((b) => b.productId === p.id);
+
+      const baseSelling = productBatch ? Number(productBatch.sellingPricePerBaseUnit) : 10;
+      const basePurchase = productBatch ? Number(productBatch.purchasePricePerBaseUnit) : 7.5;
+      const baseMrp = productBatch ? Number(productBatch.mrpPerBaseUnit) : 12;
+
+      let pUnits = unitsRes.rows
+        .filter((u) => u.product_id === p.id)
+        .map((u) => {
+          const factor = Number(u.conversion_factor) || 1;
+          const uSelling = Number((baseSelling * factor).toFixed(2));
+          const uPurchase = Number((basePurchase * factor).toFixed(2));
+          const uMrp = Number((baseMrp * factor).toFixed(2));
+          return {
+            id: u.id,
+            level: Number(u.level),
+            unitName: u.unit_name,
+            name: u.unit_name,
+            shortCode: u.unit_name.slice(0, 4).toUpperCase(),
+            conversionFactor: factor,
+            multiplierToBase: factor,
+            isBaseUnit: Boolean(u.is_base_unit),
+            isDefaultSellingUnit: Boolean(u.is_default_selling_unit),
+            defaultSellingPrice: uSelling,
+            defaultPurchasePrice: uPurchase,
+            defaultMrp: uMrp,
+          };
+        });
+
+      if (!pUnits || pUnits.length === 0) {
+        const defaultName = p.dosage_form === 'Syrup' ? 'Bottle' : (p.dosage_form === 'Drops' ? 'Vial' : 'Tablet');
+        pUnits = [{
+          id: `UNIT-${p.id}-1`,
+          level: 1,
+          unitName: defaultName,
+          name: defaultName,
+          shortCode: defaultName.slice(0, 4).toUpperCase(),
+          conversionFactor: 1,
+          multiplierToBase: 1,
+          isBaseUnit: true,
+          isDefaultSellingUnit: true,
+          defaultSellingPrice: baseSelling,
+          defaultPurchasePrice: basePurchase,
+          defaultMrp: baseMrp,
+        }];
+      }
+
+      const defaultSellingUnit = pUnits.find((u) => u.isDefaultSellingUnit) || pUnits[0];
+      const baseUnitName = pUnits.find((u) => u.isBaseUnit)?.name || pUnits[0]?.name || 'Tablet';
+      const categoryObj = categoriesRes.rows.find((cat) => cat.id === p.category_id);
+
+      const sellingPrice = defaultSellingUnit ? defaultSellingUnit.defaultSellingPrice : baseSelling;
+      const purchasePrice = defaultSellingUnit ? defaultSellingUnit.defaultPurchasePrice : basePurchase;
+      const mrp = defaultSellingUnit ? defaultSellingUnit.defaultMrp : baseMrp;
+
+      return {
+        id: p.id,
+        name: p.name,
+        brand: p.brand,
+        manufacturer: p.brand,
+        genericName: p.generic_name,
+        categoryId: p.category_id,
+        category: categoryObj ? categoryObj.name : 'Medicines',
+        dosageForm: p.dosage_form,
+        schedule: p.schedule,
+        prescriptionRequired: Boolean(p.prescription_required),
+        requiresPrescription: Boolean(p.prescription_required),
+        storageCondition: p.storage_condition,
+        minStockLevel: Number(p.min_stock_level),
+        minStockBaseUnits: Number(p.min_stock_level),
+        maxStockLevel: Number(p.max_stock_level),
+        maxStockBaseUnits: Number(p.max_stock_level),
+        reorderPoint: Number(p.reorder_point),
+        reorderLevelBaseUnits: Number(p.reorder_point),
+        imageUrl: p.image_url,
+        image: p.image_url,
+        barcode: p.barcode,
+        sku: p.id,
+        productCode: p.barcode || p.id,
+        baseUnit: baseUnitName,
+        sellingPrice,
+        purchasePrice,
+        mrp,
+        baseSellingPrice: baseSelling,
+        basePurchasePrice: basePurchase,
+        baseMrp: baseMrp,
+        units: pUnits,
+        packagingUnits: pUnits,
+        compositions: pComps,
+        composition: pComps.map((c) => `${c.activeIngredient} ${c.strength}`).join(' + '),
+        isActive: true,
+        gstPercent: 12,
+      };
+    });
 
     // 6. Purchase Orders with Items
     const poRes = await pg.query(`
@@ -190,8 +237,12 @@ apiRouter.get('/bootstrap', async (req, res) => {
       };
     });
 
-    // 7. Sales with Items
-    const salesRes = await pg.query('SELECT * FROM sales ORDER BY created_at DESC LIMIT 100');
+    // 7. Sales with Items (all records, ordered newest first)
+    let salesRes = await pg.query('SELECT * FROM sales ORDER BY created_at DESC');
+    if (salesRes.rows.length === 0) {
+      await syncSalesFromFirestoreOnStartup();
+      salesRes = await pg.query('SELECT * FROM sales ORDER BY created_at DESC');
+    }
     const saleIds = salesRes.rows.map((s: any) => s.id);
     const saleItemsRes = saleIds.length > 0 
       ? await pg.query('SELECT * FROM sale_items WHERE sale_id = ANY($1)', [saleIds])
@@ -250,9 +301,21 @@ apiRouter.get('/bootstrap', async (req, res) => {
         });
 
       const grandTotal = Number(s.total_amount) || 0;
-      const totalCost = Number(s.total_cost) || 0;
-      const totalProfit = Number(s.net_profit) ?? (grandTotal - totalCost);
-      const profitMarginPercent = totalCost > 0 ? (totalProfit / totalCost) * 100 : (grandTotal > 0 ? 100 : 0);
+      let totalCost = Number(s.total_cost) || 0;
+      let totalProfit = Number(s.net_profit) || 0;
+      if ((totalCost === 0 || totalProfit === 0) && items.length > 0) {
+        const sumItemProfit = items.reduce((acc: number, it: any) => acc + (Number(it.itemProfit) || 0), 0);
+        const sumItemCost = items.reduce((acc: number, it: any) => acc + (Number(it.totalCost) || 0), 0);
+        if (totalProfit === 0 && sumItemProfit !== 0) totalProfit = Number(sumItemProfit.toFixed(2));
+        if (totalCost === 0 && sumItemCost > 0) totalCost = Number(sumItemCost.toFixed(2));
+      }
+      if (totalProfit === 0 && totalCost > 0 && grandTotal > 0) {
+        totalProfit = Number((grandTotal - totalCost).toFixed(2));
+      }
+      if (totalCost === 0 && totalProfit !== 0 && grandTotal > 0) {
+        totalCost = Number(Math.max(0, grandTotal - totalProfit).toFixed(2));
+      }
+      const profitMarginPercent = grandTotal > 0 ? Number(((totalProfit / grandTotal) * 100).toFixed(1)) : 0;
       const subtotal = Number(s.subtotal) || grandTotal;
       const discountAmount = Number(s.discount_amount) || 0;
       const taxAmount = Number(s.tax_amount) || 0;
@@ -385,12 +448,61 @@ apiRouter.get('/bootstrap', async (req, res) => {
       storeLogo: rawSettings.store_logo || '',
       stampLogo: rawSettings.stamp_logo || '',
       nearExpiryDays: Number(rawSettings.near_expiry_days) || 90,
+      expiryWarningDays: Number(rawSettings.near_expiry_days) || 90,
       lowStockThresholdDays: Number(rawSettings.low_stock_threshold_days) || 30,
       allowExpiredBilling: Boolean(rawSettings.allow_expired_billing),
+      allowExpiredSale: Boolean(rawSettings.allow_expired_billing),
       requireDoctorInfoScheduleH: Boolean(rawSettings.require_doctor_info_schedule_h),
+      invoicePrefix: rawSettings.invoice_prefix || 'INV-2026-',
       defaultTaxRate: Number(rawSettings.default_tax_rate) || 12,
       currencySymbol: '₹',
     };
+
+    // 10. Wholesale Value-Based Purchases & Stock Valuation Config
+    let wholesalePurchases: any[] = [];
+    let stockValueConfig: any = null;
+    try {
+      const wpRes = await pg.query(
+        'SELECT * FROM wholesale_purchases ORDER BY purchase_date DESC, created_at DESC'
+      );
+      wholesalePurchases = wpRes.rows.map((w: any) => ({
+        id: w.id,
+        entryNumber: w.entry_number,
+        supplierId: w.supplier_id || '',
+        supplierName: w.supplier_name || 'Wholesale Supplier',
+        invoiceNumber: w.invoice_number || '',
+        purchaseDate: w.purchase_date,
+        purchaseAmount: Number(w.purchase_amount) || 0,
+        expectedSellingAmount: Number(w.expected_selling_amount) || 0,
+        expectedProfit: Number(w.expected_profit) || 0,
+        expectedMarginPercent: Number(w.expected_margin_percent) || 0,
+        paymentMethod: w.payment_method || 'Cash',
+        paymentStatus: w.payment_status || 'Paid',
+        amountPaid: Number(w.amount_paid) || 0,
+        stockedInItemsCount: Number(w.stocked_in_items_count) || 0,
+        stockedInValue: Number(w.stocked_in_value) || 0,
+        category: w.category || 'Medicines',
+        notes: w.notes || '',
+        createdBy: w.created_by || 'Store Owner',
+        createdAt: w.created_at ? new Date(w.created_at).toISOString() : new Date().toISOString(),
+        updatedAt: w.updated_at ? new Date(w.updated_at).toISOString() : undefined,
+      }));
+
+      const cfgRes = await pg.query("SELECT * FROM stock_value_config WHERE id = 'default' LIMIT 1");
+      if (cfgRes.rows[0]) {
+        const c = cfgRes.rows[0];
+        stockValueConfig = {
+          openingStockCost: Number(c.opening_stock_cost) || 0,
+          openingStockSelling: Number(c.opening_stock_selling) || 0,
+          openingStockDate: c.opening_stock_date || new Date().toISOString().slice(0, 10),
+          defaultMarginPercent: Number(c.default_margin_percent) || 22,
+          useCustomOpening: Boolean(c.use_custom_opening),
+          updatedAt: c.updated_at ? new Date(c.updated_at).toISOString() : new Date().toISOString(),
+        };
+      }
+    } catch (wpErr: any) {
+      console.warn('[API /bootstrap] Wholesale purchases table notice:', wpErr?.message);
+    }
 
     res.json({
       success: true,
@@ -401,6 +513,8 @@ apiRouter.get('/bootstrap', async (req, res) => {
       products,
       batches,
       purchaseOrders,
+      wholesalePurchases,
+      stockValueConfig,
       sales,
       stockLedger,
       auditLogs,
@@ -427,7 +541,7 @@ apiRouter.post('/sales', async (req, res) => {
 // POST /api/v1/sales/sync - Direct synchronization of completed client POS sales into PostgreSQL
 apiRouter.post('/sales/sync', async (req, res) => {
   try {
-    const rawSales = req.body.sales || (req.body.sale ? [req.body.sale] : []);
+    const rawSales = Array.isArray(req.body) ? req.body : (req.body.sales || (req.body.sale ? [req.body.sale] : []));
     if (!Array.isArray(rawSales) || rawSales.length === 0) {
       return res.status(400).json({ error: 'No sales provided to sync' });
     }
@@ -471,41 +585,118 @@ apiRouter.post('/sales/sync', async (req, res) => {
         continue;
       }
 
+      const rawSaleId = String(s.id).trim().slice(0, 50);
+      const rawInvoiceNum = String(s.invoiceNumber).trim().slice(0, 100);
+      const parsedSaleDate = new Date(s.dateTime || s.createdAt || Date.now());
+      const safeSaleDateIso = isNaN(parsedSaleDate.getTime()) ? new Date().toISOString() : parsedSaleDate.toISOString();
+
+      // Ensure CAT-01 exists once per sync loop if needed for fallback product inserts
+      const ensureFallbackCategory = async () => {
+        await pg.query(`
+          INSERT INTO categories (id, name, description)
+          VALUES ('CAT-01', 'Medicines', 'General Pharmacy Medicines')
+          ON CONFLICT DO NOTHING
+        `);
+      };
+
+      const resolveOrCreateProduct = async (it: any): Promise<string> => {
+        const candidateId = String(it.productId || `PROD-SYNC-${Date.now()}`).trim().slice(0, 50);
+        const pRes = await pg.query('SELECT id FROM products WHERE id = $1', [candidateId]);
+        if (pRes.rows.length > 0) return pRes.rows[0].id;
+
+        // If client product doesn't exist in PostgreSQL yet (e.g. quick-added or offline product), insert with valid schema columns
+        await ensureFallbackCategory();
+        await pg.query(`
+          INSERT INTO products (
+            id, name, brand, generic_name, category_id, dosage_form, schedule, prescription_required
+          ) VALUES ($1, $2, $3, $4, 'CAT-01', 'Tablet', 'OTC', FALSE)
+          ON CONFLICT (id) DO NOTHING
+        `, [
+          candidateId,
+          String(it.productName || 'Medicine Item').slice(0, 255),
+          String(it.brand || 'Generic').slice(0, 255),
+          String(it.productName || 'Medicine Item').slice(0, 255),
+        ]);
+        const verifyP = await pg.query('SELECT id FROM products WHERE id = $1', [candidateId]);
+        if (verifyP.rows.length > 0) return verifyP.rows[0].id;
+
+        const anyP = await pg.query('SELECT id FROM products LIMIT 1');
+        return anyP.rows[0]?.id || candidateId;
+      };
+
+      const resolveOrCreateBatch = async (
+        it: any,
+        targetProdId: string,
+        saleBranchId: string
+      ): Promise<{ batchId: string; currentAvail: number }> => {
+        const candidateBatchId = String(it.batchId || `BATCH-SYNC-${Date.now()}-${Math.floor(Math.random() * 1000)}`).trim().slice(0, 50);
+        const bRes = await pg.query('SELECT id, available_base_quantity FROM product_batches WHERE id = $1', [candidateBatchId]);
+        if (bRes.rows.length > 0) {
+          return {
+            batchId: bRes.rows[0].id,
+            currentAvail: Math.max(0, Math.round(Number(bRes.rows[0].available_base_quantity) || 0)),
+          };
+        }
+
+        const safeBatchNum = String(it.batchNumber || `BAT-${candidateBatchId.slice(-6)}`).trim().slice(0, 100);
+        const safeExpiry = (typeof it.expiryDate === 'string' && it.expiryDate.trim()) ? it.expiryDate.trim().slice(0, 20) : '2028-12-31';
+        const sellPrice = Math.max(0, Number(it.sellingPricePerBaseUnit ?? it.sellingPricePerUnit ?? 10) || 10);
+        const mrpVal = Math.max(sellPrice, Number(it.mrp ?? it.unitMrp ?? sellPrice) || sellPrice);
+        const costVal = Math.max(0, Number(it.costPerBaseUnit ?? it.unitPurchaseCost ?? sellPrice * 0.75) || 0);
+
+        await pg.query(`
+          INSERT INTO product_batches (
+            id, product_id, batch_number, expiry_date, mrp, purchase_price_per_base_unit,
+            selling_price_per_base_unit, opening_base_quantity, available_base_quantity,
+            damaged_base_quantity, branch_id, notes
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, 100, 100, 0, $8, 'POS Batch')
+          ON CONFLICT DO NOTHING
+        `, [candidateBatchId, targetProdId, safeBatchNum, safeExpiry, mrpVal, costVal, sellPrice, saleBranchId]);
+
+        const recheck = await pg.query(
+          'SELECT id, available_base_quantity FROM product_batches WHERE id = $1 OR (product_id = $2 AND batch_number = $3 AND branch_id = $4) LIMIT 1',
+          [candidateBatchId, targetProdId, safeBatchNum, saleBranchId]
+        );
+        if (recheck.rows.length > 0) {
+          return {
+            batchId: recheck.rows[0].id,
+            currentAvail: Math.max(0, Math.round(Number(recheck.rows[0].available_base_quantity) || 0)),
+          };
+        }
+
+        const anyB = await pg.query('SELECT id, available_base_quantity FROM product_batches WHERE product_id = $1 LIMIT 1', [targetProdId]);
+        if (anyB.rows.length > 0) {
+          return {
+            batchId: anyB.rows[0].id,
+            currentAvail: Math.max(0, Math.round(Number(anyB.rows[0].available_base_quantity) || 0)),
+          };
+        }
+        return { batchId: candidateBatchId, currentAvail: 100 };
+      };
+
       // 1. Check if this exact sale ID already exists in PostgreSQL
-      const existingById = await pg.query('SELECT id, invoice_number FROM sales WHERE id = $1', [s.id]);
+      const existingById = await pg.query('SELECT id, invoice_number FROM sales WHERE id = $1', [rawSaleId]);
       if (existingById.rows.length > 0) {
         const existingSaleId = existingById.rows[0].id;
-        const saleDate = s.dateTime || s.createdAt || new Date().toISOString();
         try {
-          await pg.query('UPDATE sales SET created_at = $1 WHERE id = $2', [saleDate, existingSaleId]);
+          await pg.query('UPDATE sales SET created_at = $1 WHERE id = $2', [safeSaleDateIso, existingSaleId]);
         } catch {}
         const existingItems = await pg.query('SELECT count(*) as count FROM sale_items WHERE sale_id = $1', [existingSaleId]);
         if (parseInt(existingItems.rows[0]?.count || '0', 10) === 0 && Array.isArray(s.items) && s.items.length > 0) {
           for (const it of s.items) {
-            const itemId = it.id || `SI-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`;
-            const mult = Number(it.multiplierToBase ?? it.conversionFactor ?? 1);
-            const qty = Number(it.quantityInUnit ?? it.quantity ?? 1);
-            const baseQty = Number(it.totalBaseQuantity ?? it.baseQuantity ?? (qty * mult));
-            const sellingPrice = Number(it.sellingPricePerUnit ?? 0);
-            const purchaseCost = Number(it.costPerBaseUnit ?? it.unitPurchaseCost ?? 0);
-            const gross = Number(it.grossAmount ?? (qty * sellingPrice));
-            const disc = Number(it.discountAmount ?? 0);
-            const net = Number(it.netAmount ?? (gross - disc));
-            const profit = Number(it.profitAmount ?? it.itemProfit ?? (net - baseQty * purchaseCost));
+            const itemId = String(it.id || `SI-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`).slice(0, 50);
+            const mult = Math.max(1, Math.round(Number(it.multiplierToBase ?? it.conversionFactor ?? 1) || 1));
+            const qty = Math.max(1, Math.round(Number(it.quantityInUnit ?? it.quantity ?? 1) || 1));
+            const baseQty = Math.max(1, Math.round(Number(it.totalBaseQuantity ?? it.baseQuantity ?? (qty * mult)) || qty * mult));
+            const sellingPrice = Number(it.sellingPricePerUnit ?? 0) || 0;
+            const purchaseCost = Number(it.costPerBaseUnit ?? it.unitPurchaseCost ?? 0) || 0;
+            const gross = Number(it.grossAmount ?? (qty * sellingPrice)) || 0;
+            const disc = Number(it.discountAmount ?? 0) || 0;
+            const net = Number(it.netAmount ?? (gross - disc)) || 0;
+            const profit = Number(it.profitAmount ?? it.itemProfit ?? (net - baseQty * purchaseCost)) || 0;
 
-            let targetProdId = it.productId;
-            const pRes = await pg.query('SELECT id FROM products WHERE id = $1', [targetProdId]);
-            if (pRes.rows.length === 0) {
-              const anyP = await pg.query('SELECT id FROM products LIMIT 1');
-              if (anyP.rows.length > 0) targetProdId = anyP.rows[0].id;
-            }
-
-            let targetBatchId = it.batchId;
-            const bRes = await pg.query('SELECT id, available_base_quantity FROM product_batches WHERE id = $1', [targetBatchId]);
-            if (bRes.rows.length === 0) {
-              const anyB = await pg.query('SELECT id, available_base_quantity FROM product_batches WHERE product_id = $1 LIMIT 1', [targetProdId]);
-              if (anyB.rows.length > 0) targetBatchId = anyB.rows[0].id;
-            }
+            const targetProdId = await resolveOrCreateProduct(it);
+            const { batchId: targetBatchId } = await resolveOrCreateBatch(it, targetProdId, defaultBranchId);
 
             await pg.query(`
               INSERT INTO sale_items (
@@ -520,20 +711,20 @@ apiRouter.post('/sales/sync', async (req, res) => {
               existingSaleId,
               targetProdId,
               targetBatchId,
-              it.unitName || 'Strip',
+              String(it.unitName || 'Strip').slice(0, 50),
               mult,
               qty,
               baseQty,
-              Number(it.mrp ?? it.unitMrp ?? 0),
+              Number(it.mrp ?? it.unitMrp ?? 0) || 0,
               sellingPrice,
               purchaseCost,
               gross,
               disc,
               net,
               profit,
-              it.productName || '',
-              it.brand || '',
-              it.batchNumber || ''
+              String(it.productName || '').slice(0, 255),
+              String(it.brand || '').slice(0, 255),
+              String(it.batchNumber || '').slice(0, 100)
             ]);
           }
         }
@@ -542,7 +733,8 @@ apiRouter.post('/sales/sync', async (req, res) => {
       }
 
       // 2. Check if invoice_number collides with an existing sale. If so, assign the next available unique invoice number!
-      const existingByInv = await pg.query('SELECT id FROM sales WHERE invoice_number = $1', [s.invoiceNumber]);
+      let finalInvoiceNumber = rawInvoiceNum;
+      const existingByInv = await pg.query('SELECT id FROM sales WHERE invoice_number = $1', [finalInvoiceNumber]);
       if (existingByInv.rows.length > 0) {
         const allInvsRes = await pg.query('SELECT invoice_number FROM sales');
         let maxNum = 1000;
@@ -553,18 +745,39 @@ apiRouter.post('/sales/sync', async (req, res) => {
             if (!isNaN(val) && val > maxNum) maxNum = val;
           }
         }
-        s.invoiceNumber = `INV-2026-${maxNum + 1}`;
+        finalInvoiceNumber = `INV-2026-${maxNum + 1}`;
+        s.invoiceNumber = finalInvoiceNumber;
       }
 
       // 3. Insert fresh sale
-      const subtotal = Number(s.subtotal ?? s.grandTotal ?? 0);
-      const totalAmount = Number(s.grandTotal ?? s.totalAmount ?? 0);
-      const totalCost = Number(s.totalCost ?? 0);
-      const netProfit = Number(s.totalProfit ?? s.netProfit ?? (totalAmount - totalCost));
-      const discAmount = Number(s.discountAmount ?? s.discountTotal ?? 0);
-      const taxAmount = Number(s.taxAmount ?? s.taxTotal ?? 0);
-      const amountPaid = Number(s.amountPaid ?? totalAmount);
-      const changeReturned = Number(s.changeGiven ?? s.changeReturned ?? 0);
+      const subtotal = Number(s.subtotal ?? s.grandTotal ?? 0) || 0;
+      const totalAmount = Number(s.grandTotal ?? s.totalAmount ?? 0) || 0;
+      let totalCost = Number(s.totalCost ?? 0) || 0;
+      let netProfit = Number(s.totalProfit ?? s.netProfit ?? 0) || 0;
+      if ((totalCost === 0 || netProfit === 0) && Array.isArray(s.items) && s.items.length > 0) {
+        let itemCost = 0;
+        let itemProfit = 0;
+        for (const it of s.items) {
+          const mult = Math.max(1, Number(it.multiplierToBase ?? it.conversionFactor ?? 1) || 1);
+          const qty = Math.max(1, Number(it.quantityInUnit ?? it.quantity ?? 1) || 1);
+          const baseQty = Math.max(1, Number(it.totalBaseQuantity ?? it.baseQuantity ?? qty * mult) || qty * mult);
+          const sell = Number(it.sellingPricePerUnit ?? it.unitSellingPrice ?? 0) || 0;
+          const gross = Number(it.grossAmount ?? qty * sell) || 0;
+          const net = Number(it.netAmount ?? it.totalAmount ?? (gross - (Number(it.discountAmount ?? 0) || 0))) || 0;
+          const p = Number(it.profitAmount ?? it.itemProfit ?? it.profit ?? 0) || 0;
+          const c = Number(it.totalCost ?? 0) || (Number(it.costPerBaseUnit ?? 0) > 0 ? Number(it.costPerBaseUnit) * baseQty : (Number(it.unitPurchaseCost ?? 0) > 0 ? Number(it.unitPurchaseCost) * qty : (p !== 0 && net > 0 ? Math.max(0, net - p) : 0)));
+          itemCost += c;
+          itemProfit += p !== 0 ? p : (c > 0 && net > 0 ? net - c : 0);
+        }
+        if (netProfit === 0 && itemProfit !== 0) netProfit = Number(itemProfit.toFixed(2));
+        if (totalCost === 0 && itemCost > 0) totalCost = Number(itemCost.toFixed(2));
+      }
+      if (netProfit === 0 && totalCost > 0 && totalAmount > 0) netProfit = Number((totalAmount - totalCost).toFixed(2));
+      if (totalCost === 0 && netProfit !== 0 && totalAmount > 0) totalCost = Number(Math.max(0, totalAmount - netProfit).toFixed(2));
+      const discAmount = Number(s.discountAmount ?? s.discountTotal ?? 0) || 0;
+      const taxAmount = Number(s.taxAmount ?? s.taxTotal ?? 0) || 0;
+      const amountPaid = Number(s.amountPaid ?? totalAmount) || 0;
+      const changeReturned = Number(s.changeGiven ?? s.changeReturned ?? 0) || 0;
 
       // Ensure a valid branch_id for this sale exists
       let saleBranchId = defaultBranchId;
@@ -582,24 +795,25 @@ apiRouter.post('/sales/sync', async (req, res) => {
         // Ensure customer exists in PostgreSQL table and foreign key is guaranteed valid
         let validCustomerId: string | null = null;
         if (s.customerId) {
+          const safeCustId = String(s.customerId).trim().slice(0, 50);
           try {
-            let custCheck = await pg.query('SELECT id FROM customers WHERE id = $1', [s.customerId]);
+            let custCheck = await pg.query('SELECT id FROM customers WHERE id = $1', [safeCustId]);
             if (custCheck.rows.length === 0) {
               await pg.query(`
                 INSERT INTO customers (id, name, phone, email, address)
                 VALUES ($1, $2, $3, $4, $5)
                 ON CONFLICT (id) DO NOTHING
               `, [
-                s.customerId,
-                s.customerName || 'Walk-in Customer',
-                s.customerPhone || 'N/A',
-                s.customerEmail || null,
+                safeCustId,
+                String(s.customerName || 'Walk-in Customer').slice(0, 255),
+                String(s.customerPhone || 'N/A').slice(0, 50),
+                s.customerEmail ? String(s.customerEmail).slice(0, 255) : null,
                 s.customerAddress || null
               ]);
-              custCheck = await pg.query('SELECT id FROM customers WHERE id = $1', [s.customerId]);
+              custCheck = await pg.query('SELECT id FROM customers WHERE id = $1', [safeCustId]);
             }
             if (custCheck.rows.length > 0) {
-              validCustomerId = s.customerId;
+              validCustomerId = safeCustId;
             }
           } catch (custErr) {
             console.warn('[sales/sync] Customer verification notice, setting customer_id to null:', custErr);
@@ -616,79 +830,42 @@ apiRouter.post('/sales/sync', async (req, res) => {
             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 'Completed', $17, $18, $19
           )
         `, [
-          s.id,
-          s.invoiceNumber,
+          rawSaleId,
+          finalInvoiceNumber,
           saleBranchId,
           validCustomerId,
-          s.customerName || 'Walk-in Customer',
-          s.customerPhone || '',
-          s.doctorName || '',
+          String(s.customerName || 'Walk-in Customer').slice(0, 255),
+          String(s.customerPhone || '').slice(0, 50),
+          String(s.doctorName || '').slice(0, 255),
           subtotal,
           discAmount,
           taxAmount,
           totalAmount,
           totalCost,
           netProfit,
-          s.paymentMethod || 'Cash',
+          String(s.paymentMethod || 'Cash').slice(0, 50),
           amountPaid,
           changeReturned,
           s.notes || '',
-          s.cashierName || 'Cashier',
-          s.dateTime || new Date().toISOString()
+          String(s.cashierName || 'Cashier').slice(0, 100),
+          safeSaleDateIso
         ]);
 
         if (Array.isArray(s.items)) {
           for (const it of s.items) {
-            const itemId = it.id || `SI-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`;
-            const mult = Number(it.multiplierToBase ?? it.conversionFactor ?? 1);
-            const qty = Number(it.quantityInUnit ?? it.quantity ?? 1);
-            const baseQty = Number(it.totalBaseQuantity ?? it.baseQuantity ?? (qty * mult));
-            const sellingPrice = Number(it.sellingPricePerUnit ?? 0);
-            const purchaseCost = Number(it.costPerBaseUnit ?? it.unitPurchaseCost ?? 0);
-            const gross = Number(it.grossAmount ?? (qty * sellingPrice));
-            const disc = Number(it.discountAmount ?? 0);
-            const net = Number(it.netAmount ?? (gross - disc));
-            const profit = Number(it.profitAmount ?? it.itemProfit ?? (net - baseQty * purchaseCost));
+            const itemId = String(it.id || `SI-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`).slice(0, 50);
+            const mult = Math.max(1, Math.round(Number(it.multiplierToBase ?? it.conversionFactor ?? 1) || 1));
+            const qty = Math.max(1, Math.round(Number(it.quantityInUnit ?? it.quantity ?? 1) || 1));
+            const baseQty = Math.max(1, Math.round(Number(it.totalBaseQuantity ?? it.baseQuantity ?? (qty * mult)) || qty * mult));
+            const sellingPrice = Number(it.sellingPricePerUnit ?? 0) || 0;
+            const purchaseCost = Number(it.costPerBaseUnit ?? it.unitPurchaseCost ?? 0) || 0;
+            const gross = Number(it.grossAmount ?? (qty * sellingPrice)) || 0;
+            const disc = Number(it.discountAmount ?? 0) || 0;
+            const net = Number(it.netAmount ?? (gross - disc)) || 0;
+            const profit = Number(it.profitAmount ?? it.itemProfit ?? (net - baseQty * purchaseCost)) || 0;
 
-            // Verify product exists, or resolve valid product
-            let targetProdId = it.productId;
-            const pRes = await pg.query('SELECT id FROM products WHERE id = $1', [targetProdId]);
-            if (pRes.rows.length === 0) {
-              const anyP = await pg.query('SELECT id FROM products LIMIT 1');
-              if (anyP.rows.length > 0) {
-                targetProdId = anyP.rows[0].id;
-              } else {
-                await pg.query(`
-                  INSERT INTO products (id, name, brand, base_unit, min_stock_base_units, max_stock_base_units, reorder_level_base_units, purchase_price, selling_price, profit_percentage, gst_percent)
-                  VALUES ($1, $2, 'AushadhiX Pharma', 'Tablet', 10, 500, 20, 80, 100, 25, 12)
-                  ON CONFLICT (id) DO NOTHING
-                `, [targetProdId, it.productName || 'Medicine Item']);
-              }
-            }
-
-            // Verify batch exists, or resolve valid batch
-            let targetBatchId = it.batchId;
-            const bRes = await pg.query('SELECT id, available_base_quantity FROM product_batches WHERE id = $1', [targetBatchId]);
-            let currentAvail = 100;
-            if (bRes.rows.length === 0) {
-              const anyB = await pg.query('SELECT id, available_base_quantity FROM product_batches WHERE product_id = $1 LIMIT 1', [targetProdId]);
-              if (anyB.rows.length > 0) {
-                targetBatchId = anyB.rows[0].id;
-                currentAvail = Number(anyB.rows[0].available_base_quantity);
-              } else {
-                await pg.query(`
-                  INSERT INTO product_batches (
-                    id, product_id, batch_number, expiry_date, mrp, purchase_price_per_base_unit,
-                    selling_price_per_base_unit, opening_base_quantity, available_base_quantity,
-                    damaged_base_quantity, branch_id, notes
-                  ) VALUES ($1, $2, $3, '2028-12-31', 12, 10, 12, 100, 100, 0, $4, 'POS Batch')
-                  ON CONFLICT (id) DO NOTHING
-                `, [targetBatchId, targetProdId, it.batchNumber || 'BAT-AUTO', saleBranchId]);
-                currentAvail = 100;
-              }
-            } else {
-              currentAvail = Number(bRes.rows[0].available_base_quantity);
-            }
+            const targetProdId = await resolveOrCreateProduct(it);
+            const { batchId: targetBatchId, currentAvail } = await resolveOrCreateBatch(it, targetProdId, saleBranchId);
 
             await pg.query(`
               INSERT INTO sale_items (
@@ -700,31 +877,31 @@ apiRouter.post('/sales/sync', async (req, res) => {
               ON CONFLICT (id) DO NOTHING
             `, [
               itemId,
-              s.id,
+              rawSaleId,
               targetProdId,
               targetBatchId,
-              it.unitName || 'Strip',
+              String(it.unitName || 'Strip').slice(0, 50),
               mult,
               qty,
               baseQty,
-              Number(it.mrp ?? it.unitMrp ?? 0),
+              Number(it.mrp ?? it.unitMrp ?? 0) || 0,
               sellingPrice,
               purchaseCost,
               gross,
               disc,
               net,
               profit,
-              it.productName || '',
-              it.brand || '',
-              it.batchNumber || ''
+              String(it.productName || '').slice(0, 255),
+              String(it.brand || '').slice(0, 255),
+              String(it.batchNumber || '').slice(0, 100)
             ]);
 
-            // Deduct batch quantity
-            const newAvail = Math.max(0, currentAvail - baseQty);
+            // Deduct batch quantity (integers)
+            const newAvail = Math.max(0, Math.round(currentAvail - baseQty));
             await pg.query('UPDATE product_batches SET available_base_quantity = $1 WHERE id = $2', [newAvail, targetBatchId]);
 
             // Log movement
-            const movId = 'MOV-' + Date.now() + '-' + Math.floor(Math.random() * 1000);
+            const movId = (`MOV-${Date.now()}-${Math.floor(Math.random() * 10000)}`).slice(0, 50);
             await pg.query(`
               INSERT INTO inventory_movements (
                 id, branch_id, product_id, batch_id, movement_type,
@@ -738,18 +915,35 @@ apiRouter.post('/sales/sync', async (req, res) => {
               targetProdId,
               targetBatchId,
               -baseQty,
-              currentAvail,
+              Math.round(currentAvail),
               newAvail,
-              it.unitName || 'Unit',
-              s.invoiceNumber,
+              String(it.unitName || 'Unit').slice(0, 50),
+              finalInvoiceNumber,
               `POS Sale Sync: ${qty} ${it.unitName || ''}`,
-              s.cashierName || 'Cashier'
+              String(s.cashierName || 'Cashier').slice(0, 100)
             ]);
           }
         }
         savedCount++;
-        savedSales.push(s);
+        savedSales.push({ ...s, id: rawSaleId, invoiceNumber: finalInvoiceNumber });
       }
+
+      // Automatically update local persistent sales snapshot
+      try {
+        const fs = await import('fs');
+        const path = await import('path');
+        const snapPath = path.resolve(process.cwd(), 'server/data/sales_snapshot.json');
+        let currentSnap: any[] = [];
+        if (fs.existsSync(snapPath)) {
+          currentSnap = JSON.parse(fs.readFileSync(snapPath, 'utf8'));
+        }
+        for (const ns of savedSales) {
+          const idx = currentSnap.findIndex((x: any) => x.id === ns.id || x.invoiceNumber === ns.invoiceNumber);
+          if (idx >= 0) currentSnap[idx] = ns;
+          else currentSnap.push(ns);
+        }
+        fs.writeFileSync(snapPath, JSON.stringify(currentSnap, null, 2));
+      } catch {}
 
       res.json({ success: true, savedCount, sales: savedSales });
     } catch (error: any) {
@@ -916,7 +1110,11 @@ apiRouter.post('/sales/:id/cancel', async (req, res) => {
 // GET /api/v1/sales - Query all active historical sales
 apiRouter.get('/sales', async (req, res) => {
   try {
-    const salesRes = await pg.query('SELECT * FROM sales ORDER BY created_at DESC LIMIT 100');
+    let salesRes = await pg.query('SELECT * FROM sales ORDER BY created_at DESC LIMIT 100');
+    if (salesRes.rows.length === 0) {
+      await syncSalesFromFirestoreOnStartup();
+      salesRes = await pg.query('SELECT * FROM sales ORDER BY created_at DESC LIMIT 100');
+    }
     const saleIds = salesRes.rows.map((s: any) => s.id);
     const saleItemsRes = saleIds.length > 0 
       ? await pg.query('SELECT * FROM sale_items WHERE sale_id = ANY($1)', [saleIds])
@@ -960,9 +1158,29 @@ apiRouter.get('/sales', async (req, res) => {
             netAmount,
             totalAmount: netAmount,
             totalCost,
+            profit,
+            profitAmount: profit,
             itemProfit: profit,
+            profitPercent: totalCost > 0 ? (profit / totalCost) * 100 : 0,
           };
         });
+
+      const grandTotal = Number(s.total_amount) || 0;
+      let totalCost = Number(s.total_cost) || 0;
+      let totalProfit = Number(s.net_profit) || 0;
+      if ((totalCost === 0 || totalProfit === 0) && items.length > 0) {
+        const sumItemProfit = items.reduce((acc: number, it: any) => acc + (Number(it.itemProfit) || 0), 0);
+        const sumItemCost = items.reduce((acc: number, it: any) => acc + (Number(it.totalCost) || 0), 0);
+        if (totalProfit === 0 && sumItemProfit !== 0) totalProfit = Number(sumItemProfit.toFixed(2));
+        if (totalCost === 0 && sumItemCost > 0) totalCost = Number(sumItemCost.toFixed(2));
+      }
+      if (totalProfit === 0 && totalCost > 0 && grandTotal > 0) {
+        totalProfit = Number((grandTotal - totalCost).toFixed(2));
+      }
+      if (totalCost === 0 && totalProfit !== 0 && grandTotal > 0) {
+        totalCost = Number(Math.max(0, grandTotal - totalProfit).toFixed(2));
+      }
+      const profitMarginPercent = grandTotal > 0 ? Number(((totalProfit / grandTotal) * 100).toFixed(1)) : 0;
 
       return {
         id: s.id,
@@ -973,17 +1191,18 @@ apiRouter.get('/sales', async (req, res) => {
         customerPhone: s.customer_phone || '',
         doctorName: s.doctor_name || '',
         dateTime: s.created_at ? new Date(s.created_at).toISOString() : new Date().toISOString(),
-        totalAmount: Number(s.total_amount),
-        grandTotal: Number(s.total_amount),
-        subtotal: Number(s.subtotal),
-        discountAmount: Number(s.discount_amount),
-        taxAmount: Number(s.tax_amount),
-        totalCost: Number(s.total_cost),
-        totalProfit: Number(s.net_profit),
-        netProfit: Number(s.net_profit),
+        totalAmount: grandTotal,
+        grandTotal,
+        subtotal: Number(s.subtotal) || grandTotal,
+        discountAmount: Number(s.discount_amount) || 0,
+        taxAmount: Number(s.tax_amount) || 0,
+        totalCost,
+        totalProfit,
+        netProfit: totalProfit,
+        profitMarginPercent,
         paymentMethod: s.payment_method || 'Cash',
-        amountPaid: Number(s.amount_paid),
-        changeReturned: Number(s.change_returned),
+        amountPaid: Number(s.amount_paid) || grandTotal,
+        changeReturned: Number(s.change_returned) || 0,
         status: s.status,
         notes: s.notes || '',
         items,
@@ -995,6 +1214,111 @@ apiRouter.get('/sales', async (req, res) => {
   }
 });
 
+// GET /api/v1/reports/sales-export.csv - Download complete PostgreSQL sales & profit dataset as CSV
+apiRouter.get('/reports/sales-export.csv', async (req, res) => {
+  try {
+    const monthFilter = typeof req.query.month === 'string' ? req.query.month.trim() : '';
+    const salesRes = await pg.query('SELECT * FROM sales ORDER BY created_at DESC');
+    const itemsRes = await pg.query('SELECT * FROM sale_items');
+    const itemsBySale = new Map<string, any[]>();
+    for (const it of itemsRes.rows) {
+      const arr = itemsBySale.get(it.sale_id) || [];
+      arr.push(it);
+      itemsBySale.set(it.sale_id, arr);
+    }
+
+    const esc = (v: any) => {
+      const s = String(v ?? '');
+      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+
+    const headers = [
+      'Invoice No', 'Sale ID', 'DateTime', 'Month', 'Customer Name', 'Customer Phone', 'Doctor Name',
+      'Items Count', 'Items Detail', 'Subtotal (INR)', 'Discount (INR)', 'Tax (INR)',
+      'Grand Total (INR)', 'Total Cost (INR)', 'Gross Profit (INR)', 'Profit Margin (%)',
+      'Payment Method', 'Amount Paid (INR)', 'Status'
+    ];
+    const lines = [headers.map(esc).join(',')];
+
+    for (const s of salesRes.rows) {
+      const dtIso = s.created_at ? new Date(s.created_at).toISOString() : '';
+      const ym = dtIso.slice(0, 7);
+      if (monthFilter && ym !== monthFilter) continue;
+
+      const items = itemsBySale.get(s.id) || [];
+      const total = Number(s.total_amount || 0);
+      let cost = Number(s.total_cost || 0);
+      let profit = Number(s.net_profit || 0);
+      if ((cost === 0 || profit === 0) && items.length > 0) {
+        let itemCost = 0;
+        let itemProfit = 0;
+        for (const it of items) {
+          const qty = Number(it.quantity || 1);
+          const net = Number(it.net_amount || 0);
+          const p = Number(it.item_profit || 0);
+          const unitCost = Number(it.unit_purchase_cost || 0);
+          itemProfit += p;
+          itemCost += net - p > 0 ? net - p : unitCost * qty;
+        }
+        if (profit === 0 && itemProfit !== 0) profit = itemProfit;
+        if (cost === 0 && itemCost > 0) cost = itemCost;
+      }
+      if (profit === 0 && cost > 0 && total > 0) profit = total - cost;
+      if (cost === 0 && profit !== 0 && total > 0) cost = Math.max(0, total - profit);
+      const margin = total > 0 ? (profit / total) * 100 : 0;
+      const itemsSummary = items
+        .map((it) => `${it.product_name || 'Item'} (${it.quantity || 1} ${it.packaging_unit || 'Unit'})`)
+        .join(' | ');
+
+      lines.push([
+        s.invoice_number || '',
+        s.id || '',
+        dtIso,
+        ym,
+        s.customer_name || 'Walk-in Customer',
+        s.customer_phone || '',
+        s.doctor_name || '',
+        items.length,
+        itemsSummary,
+        Number(s.subtotal || total).toFixed(2),
+        Number(s.discount_amount || 0).toFixed(2),
+        Number(s.tax_amount || 0).toFixed(2),
+        total.toFixed(2),
+        cost.toFixed(2),
+        profit.toFixed(2),
+        margin.toFixed(2),
+        s.payment_method || 'Cash',
+        Number(s.amount_paid || total).toFixed(2),
+        s.status || 'Completed',
+      ].map(esc).join(','));
+    }
+
+    const filename = monthFilter ? `AushadhiX_Sales_${monthFilter}.csv` : 'AushadhiX_All_Sales_Export.csv';
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send('\uFEFF' + lines.join('\n'));
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+const removeSaleFromSnapshot = async (targetId: string) => {
+  try {
+    const fs = await import('fs');
+    const path = await import('path');
+    const snapPath = path.resolve(process.cwd(), 'server/data/sales_snapshot.json');
+    if (fs.existsSync(snapPath)) {
+      const snap = JSON.parse(fs.readFileSync(snapPath, 'utf8'));
+      if (Array.isArray(snap)) {
+        const filtered = snap.filter((x: any) => x?.id !== targetId && x?.invoiceNumber !== targetId);
+        if (filtered.length !== snap.length) {
+          fs.writeFileSync(snapPath, JSON.stringify(filtered, null, 2));
+        }
+      }
+    }
+  } catch {}
+};
+
 // DELETE /api/v1/sales/:id - Remove / purge an invoice by ID or invoice number and restore stock
 apiRouter.delete('/sales/:id', async (req, res) => {
   const targetId = req.params.id;
@@ -1002,6 +1326,7 @@ apiRouter.delete('/sales/:id', async (req, res) => {
   const items = req.body?.items || [];
   try {
     const result = await deleteSaleTransaction(targetId, deletedBy, items);
+    await removeSaleFromSnapshot(targetId);
     res.json(result);
   } catch (err: any) {
     console.error(`[API DELETE /sales/${targetId}] Error:`, err.message);
@@ -1016,6 +1341,7 @@ apiRouter.post('/sales/:id/delete', async (req, res) => {
   const items = req.body?.items || [];
   try {
     const result = await deleteSaleTransaction(targetId, deletedBy, items);
+    await removeSaleFromSnapshot(targetId);
     res.json(result);
   } catch (err: any) {
     console.error(`[API POST /sales/${targetId}/delete] Error:`, err.message);
@@ -1177,58 +1503,292 @@ apiRouter.post('/purchase-orders', async (req, res) => {
   }
 });
 
+// POST /api/v1/wholesale-purchases - Create or upsert a wholesale value purchase entry
+apiRouter.post('/wholesale-purchases', async (req, res) => {
+  try {
+    const b = req.body || {};
+    const id = String(b.id || `WP-${Date.now()}`).slice(0, 50);
+    const entryNumber = String(b.entryNumber || `WP-${new Date().getFullYear()}-${Date.now().toString().slice(-4)}`).slice(0, 100);
+    const supplierId = b.supplierId ? String(b.supplierId).slice(0, 50) : null;
+    const supplierName = String(b.supplierName || 'Wholesale Supplier').trim().slice(0, 255);
+    const invoiceNumber = b.invoiceNumber ? String(b.invoiceNumber).trim().slice(0, 100) : '';
+    const purchaseDate = String(b.purchaseDate || new Date().toISOString().slice(0, 10)).slice(0, 20);
+    const purchaseAmount = Math.max(0, Number(b.purchaseAmount) || 0);
+    const expectedSellingAmount = Math.max(0, Number(b.expectedSellingAmount) || purchaseAmount);
+    const expectedProfit = Number((expectedSellingAmount - purchaseAmount).toFixed(2));
+    const expectedMarginPercent =
+      expectedSellingAmount > 0
+        ? Number(((expectedProfit / expectedSellingAmount) * 100).toFixed(2))
+        : Number(b.expectedMarginPercent) || 0;
+    const paymentMethod = String(b.paymentMethod || 'Cash').slice(0, 50);
+    const paymentStatus = String(b.paymentStatus || 'Paid').slice(0, 30);
+    const amountPaid = Math.max(0, Number(b.amountPaid ?? (paymentStatus === 'Paid' ? purchaseAmount : 0)) || 0);
+    const stockedInItemsCount = Math.max(0, Math.floor(Number(b.stockedInItemsCount) || 0));
+    const stockedInValue = Math.max(0, Number(b.stockedInValue) || 0);
+    const category = String(b.category || 'Medicines').slice(0, 100);
+    const notes = String(b.notes || '');
+    const createdBy = String(b.createdBy || 'Store Owner').slice(0, 100);
+
+    if (purchaseAmount <= 0) {
+      return res.status(400).json({ error: 'Purchase amount must be greater than zero' });
+    }
+
+    await pg.query(
+      `INSERT INTO wholesale_purchases (
+        id, entry_number, supplier_id, supplier_name, invoice_number, purchase_date,
+        purchase_amount, expected_selling_amount, expected_profit, expected_margin_percent,
+        payment_method, payment_status, amount_paid, stocked_in_items_count, stocked_in_value,
+        category, notes, created_by, updated_at
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,CURRENT_TIMESTAMP)
+      ON CONFLICT (id) DO UPDATE SET
+        supplier_id = EXCLUDED.supplier_id,
+        supplier_name = EXCLUDED.supplier_name,
+        invoice_number = EXCLUDED.invoice_number,
+        purchase_date = EXCLUDED.purchase_date,
+        purchase_amount = EXCLUDED.purchase_amount,
+        expected_selling_amount = EXCLUDED.expected_selling_amount,
+        expected_profit = EXCLUDED.expected_profit,
+        expected_margin_percent = EXCLUDED.expected_margin_percent,
+        payment_method = EXCLUDED.payment_method,
+        payment_status = EXCLUDED.payment_status,
+        amount_paid = EXCLUDED.amount_paid,
+        stocked_in_items_count = EXCLUDED.stocked_in_items_count,
+        stocked_in_value = EXCLUDED.stocked_in_value,
+        category = EXCLUDED.category,
+        notes = EXCLUDED.notes,
+        updated_at = CURRENT_TIMESTAMP`,
+      [
+        id,
+        entryNumber,
+        supplierId,
+        supplierName,
+        invoiceNumber,
+        purchaseDate,
+        purchaseAmount,
+        expectedSellingAmount,
+        expectedProfit,
+        expectedMarginPercent,
+        paymentMethod,
+        paymentStatus,
+        amountPaid,
+        stockedInItemsCount,
+        stockedInValue,
+        category,
+        notes,
+        createdBy,
+      ]
+    );
+
+    res.status(201).json({ success: true, id, entryNumber });
+  } catch (error: any) {
+    console.error('[API POST /wholesale-purchases] Error:', error.message);
+    res.status(400).json({ error: error.message });
+  }
+});
+
+// PUT /api/v1/wholesale-purchases/:id - Update an existing wholesale purchase entry
+apiRouter.put('/wholesale-purchases/:id', async (req, res) => {
+  try {
+    const id = String(req.params.id || '').slice(0, 50);
+    const b = req.body || {};
+    const existing = await pg.query('SELECT * FROM wholesale_purchases WHERE id = $1 LIMIT 1', [id]);
+    if (!existing.rows[0]) {
+      return res.status(404).json({ error: 'Wholesale purchase entry not found' });
+    }
+    const cur = existing.rows[0];
+    const purchaseAmount = b.purchaseAmount !== undefined ? Math.max(0, Number(b.purchaseAmount) || 0) : Number(cur.purchase_amount);
+    const expectedSellingAmount =
+      b.expectedSellingAmount !== undefined
+        ? Math.max(0, Number(b.expectedSellingAmount) || 0)
+        : Number(cur.expected_selling_amount);
+    const expectedProfit = Number((expectedSellingAmount - purchaseAmount).toFixed(2));
+    const expectedMarginPercent =
+      expectedSellingAmount > 0
+        ? Number(((expectedProfit / expectedSellingAmount) * 100).toFixed(2))
+        : Number(cur.expected_margin_percent) || 0;
+
+    await pg.query(
+      `UPDATE wholesale_purchases SET
+        supplier_id = $2,
+        supplier_name = $3,
+        invoice_number = $4,
+        purchase_date = $5,
+        purchase_amount = $6,
+        expected_selling_amount = $7,
+        expected_profit = $8,
+        expected_margin_percent = $9,
+        payment_method = $10,
+        payment_status = $11,
+        amount_paid = $12,
+        stocked_in_items_count = $13,
+        stocked_in_value = $14,
+        category = $15,
+        notes = $16,
+        updated_at = CURRENT_TIMESTAMP
+      WHERE id = $1`,
+      [
+        id,
+        b.supplierId !== undefined ? (b.supplierId || null) : cur.supplier_id,
+        b.supplierName !== undefined ? String(b.supplierName).slice(0, 255) : cur.supplier_name,
+        b.invoiceNumber !== undefined ? String(b.invoiceNumber).slice(0, 100) : cur.invoice_number,
+        b.purchaseDate !== undefined ? String(b.purchaseDate).slice(0, 20) : cur.purchase_date,
+        purchaseAmount,
+        expectedSellingAmount,
+        expectedProfit,
+        expectedMarginPercent,
+        b.paymentMethod !== undefined ? String(b.paymentMethod).slice(0, 50) : cur.payment_method,
+        b.paymentStatus !== undefined ? String(b.paymentStatus).slice(0, 30) : cur.payment_status,
+        b.amountPaid !== undefined ? Math.max(0, Number(b.amountPaid) || 0) : Number(cur.amount_paid),
+        b.stockedInItemsCount !== undefined ? Math.max(0, Math.floor(Number(b.stockedInItemsCount) || 0)) : Number(cur.stocked_in_items_count),
+        b.stockedInValue !== undefined ? Math.max(0, Number(b.stockedInValue) || 0) : Number(cur.stocked_in_value),
+        b.category !== undefined ? String(b.category).slice(0, 100) : cur.category,
+        b.notes !== undefined ? String(b.notes) : cur.notes,
+      ]
+    );
+
+    res.json({ success: true, id });
+  } catch (error: any) {
+    console.error('[API PUT /wholesale-purchases/:id] Error:', error.message);
+    res.status(400).json({ error: error.message });
+  }
+});
+
+// DELETE /api/v1/wholesale-purchases/:id - Remove a wholesale purchase entry
+apiRouter.delete('/wholesale-purchases/:id', async (req, res) => {
+  try {
+    const id = String(req.params.id || '').slice(0, 50);
+    await pg.query('DELETE FROM wholesale_purchases WHERE id = $1', [id]);
+    res.json({ success: true, id });
+  } catch (error: any) {
+    console.error('[API DELETE /wholesale-purchases/:id] Error:', error.message);
+    res.status(400).json({ error: error.message });
+  }
+});
+
+// PUT /api/v1/stock-value-config - Update opening stock baseline and expected margin configuration
+apiRouter.put('/stock-value-config', async (req, res) => {
+  try {
+    const b = req.body || {};
+    const openingStockCost = Math.max(0, Number(b.openingStockCost) || 0);
+    const openingStockSelling = Math.max(0, Number(b.openingStockSelling) || 0);
+    const openingStockDate = String(b.openingStockDate || new Date().toISOString().slice(0, 10)).slice(0, 20);
+    const defaultMarginPercent = Math.min(90, Math.max(0, Number(b.defaultMarginPercent ?? 22) || 22));
+    const useCustomOpening = Boolean(b.useCustomOpening);
+
+    await pg.query(
+      `INSERT INTO stock_value_config (
+        id, opening_stock_cost, opening_stock_selling, opening_stock_date,
+        default_margin_percent, use_custom_opening, updated_at
+      ) VALUES ('default', $1, $2, $3, $4, $5, CURRENT_TIMESTAMP)
+      ON CONFLICT (id) DO UPDATE SET
+        opening_stock_cost = EXCLUDED.opening_stock_cost,
+        opening_stock_selling = EXCLUDED.opening_stock_selling,
+        opening_stock_date = EXCLUDED.opening_stock_date,
+        default_margin_percent = EXCLUDED.default_margin_percent,
+        use_custom_opening = EXCLUDED.use_custom_opening,
+        updated_at = CURRENT_TIMESTAMP`,
+      [openingStockCost, openingStockSelling, openingStockDate, defaultMarginPercent, useCustomOpening]
+    );
+
+    res.json({ success: true });
+  } catch (error: any) {
+    console.error('[API PUT /stock-value-config] Error:', error.message);
+    res.status(400).json({ error: error.message });
+  }
+});
+
 // POST /api/v1/products - Create Product with composition and conversions
 apiRouter.post('/products', async (req, res) => {
   try {
-    const p = req.body;
-    const productId = 'PROD-' + Date.now();
+    const p = req.body || {};
+    const productId = (typeof p.id === 'string' && p.id.trim()) ? p.id.trim().slice(0, 50) : ('PROD-' + Date.now());
 
     await pg.transaction(async (tx) => {
+      // Resolve category ID by exact id or category name (e.g. 'Medicines' -> 'CAT-01')
+      let resolvedCategoryId = 'CAT-01';
+      const rawCat = String(p.categoryId || p.category || '').trim();
+      if (rawCat) {
+        const catRes = await tx.query(
+          'SELECT id FROM categories WHERE id = $1 OR LOWER(name) = LOWER($1) LIMIT 1',
+          [rawCat]
+        );
+        if (catRes.rows.length > 0) {
+          resolvedCategoryId = catRes.rows[0].id;
+        }
+      }
+      const ensureCat = await tx.query('SELECT id FROM categories WHERE id = $1', [resolvedCategoryId]);
+      if (ensureCat.rows.length === 0) {
+        await tx.query(
+          `INSERT INTO categories (id, name, description) VALUES ('CAT-01', 'Medicines', 'General Pharmacy Medicines') ON CONFLICT DO NOTHING`
+        );
+        resolvedCategoryId = 'CAT-01';
+      }
+
       await tx.query(`
         INSERT INTO products (
           id, name, brand, generic_name, category_id, dosage_form,
           schedule, prescription_required, storage_condition,
           min_stock_level, max_stock_level, reorder_point, image_url, barcode
         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+        ON CONFLICT (id) DO NOTHING
       `, [
         productId,
-        p.name,
-        p.brand || 'Generic',
-        p.genericName,
-        p.categoryId || 'CAT-01',
-        p.dosageForm || 'Tablet',
-        p.schedule || 'OTC',
+        String(p.name || 'Unnamed Product').slice(0, 255),
+        String(p.brand || 'Generic').slice(0, 255),
+        String(p.genericName || p.name || 'Generic').slice(0, 255),
+        resolvedCategoryId,
+        String(p.dosageForm || 'Tablet').slice(0, 50),
+        String(p.schedule || 'OTC').slice(0, 50),
         Boolean(p.prescriptionRequired),
-        p.storageCondition || 'Room Temperature',
-        Number(p.minStockLevel) || 20,
-        Number(p.maxStockLevel) || 500,
-        Number(p.reorderPoint) || 50,
+        String(p.storageCondition || 'Room Temperature').slice(0, 100),
+        Math.round(Number(p.minStockLevel) || 20),
+        Math.round(Number(p.maxStockLevel) || 500),
+        Math.round(Number(p.reorderPoint) || 50),
         p.imageUrl || 'https://images.unsplash.com/photo-1584308666744-24d5c474f2ae?w=400&auto=format&fit=crop&q=60',
-        p.barcode || '',
+        String(p.barcode || '').slice(0, 100),
       ]);
 
       if (p.compositions && Array.isArray(p.compositions)) {
         for (const comp of p.compositions) {
+          if (!comp?.activeIngredient) continue;
           await tx.query(`
             INSERT INTO product_compositions (id, product_id, active_ingredient, strength, is_primary)
             VALUES ($1, $2, $3, $4, $5)
-          `, ['COMP-' + Date.now() + '-' + Math.floor(Math.random() * 1000), productId, comp.activeIngredient, comp.strength, comp.isPrimary ?? true]);
+            ON CONFLICT (id) DO NOTHING
+          `, [
+            ('COMP-' + Date.now() + '-' + Math.floor(Math.random() * 1000)).slice(0, 50),
+            productId,
+            String(comp.activeIngredient).slice(0, 255),
+            String(comp.strength || '').slice(0, 100),
+            comp.isPrimary ?? true
+          ]);
         }
       }
 
       if (p.packagingUnits && Array.isArray(p.packagingUnits)) {
         for (const u of p.packagingUnits) {
+          if (!u?.unitName) continue;
           await tx.query(`
             INSERT INTO product_unit_conversions (id, product_id, level, unit_name, conversion_factor, is_base_unit, is_default_selling_unit)
             VALUES ($1, $2, $3, $4, $5, $6, $7)
-          `, ['UNIT-' + Date.now() + '-' + Math.floor(Math.random() * 1000), productId, u.level || 1, u.unitName, u.conversionFactor || 1, Boolean(u.isBaseUnit), Boolean(u.isDefaultSellingUnit)]);
+            ON CONFLICT (product_id, unit_name) DO NOTHING
+          `, [
+            ('UNIT-' + Date.now() + '-' + Math.floor(Math.random() * 1000)).slice(0, 50),
+            productId,
+            Math.max(1, Math.round(Number(u.level) || 1)),
+            String(u.unitName).slice(0, 50),
+            Math.max(1, Math.round(Number(u.conversionFactor) || 1)),
+            Boolean(u.isBaseUnit),
+            Boolean(u.isDefaultSellingUnit)
+          ]);
         }
       }
 
       await tx.query(`
         INSERT INTO audit_logs (id, branch_id, action, module, details, user_name, user_role)
         VALUES ($1, 'BRANCH-01', 'PRODUCT_CREATED', 'Catalog', $2, 'Pharmacist', 'admin')
-      `, ['AUDIT-' + Date.now(), `Created new product catalog entry: ${p.name} (${p.genericName})`]);
+        ON CONFLICT (id) DO NOTHING
+      `, [('AUDIT-' + Date.now() + '-' + Math.floor(Math.random() * 1000)).slice(0, 50), `Created new product catalog entry: ${p.name} (${p.genericName || p.name})`]);
     });
 
     res.status(201).json({ success: true, productId });
@@ -1311,10 +1871,39 @@ apiRouter.delete('/products/:id', async (req, res) => {
 // POST /api/v1/batches - Create new Batch
 apiRouter.post('/batches', async (req, res) => {
   try {
-    const b = req.body;
-    const batchId = 'BATCH-' + Date.now();
+    const b = req.body || {};
+    const batchId = (typeof b.id === 'string' && b.id.trim()) ? b.id.trim().slice(0, 50) : ('BATCH-' + Date.now());
+    const productId = String(b.productId || '').trim().slice(0, 50);
+    if (!productId) {
+      return res.status(400).json({ error: 'productId is required' });
+    }
 
     await pg.transaction(async (tx) => {
+      // Ensure parent product exists
+      const prodCheck = await tx.query('SELECT id FROM products WHERE id = $1', [productId]);
+      if (prodCheck.rows.length === 0) {
+        await tx.query(`
+          INSERT INTO categories (id, name, description)
+          VALUES ('CAT-01', 'Medicines', 'General Pharmacy Medicines')
+          ON CONFLICT DO NOTHING
+        `);
+        await tx.query(`
+          INSERT INTO products (id, name, brand, generic_name, category_id, dosage_form, schedule, prescription_required)
+          VALUES ($1, $2, 'Generic', $2, 'CAT-01', 'Tablet', 'OTC', FALSE)
+          ON CONFLICT (id) DO NOTHING
+        `, [productId, String(b.productName || 'Medicine Item').slice(0, 255)]);
+      }
+
+      // Verify supplier foreign key or leave null
+      let validSupplierId: string | null = null;
+      if (b.supplierId) {
+        const supCheck = await tx.query('SELECT id FROM suppliers WHERE id = $1', [String(b.supplierId).slice(0, 50)]);
+        if (supCheck.rows.length > 0) validSupplierId = supCheck.rows[0].id;
+      }
+
+      const openQty = Math.max(0, Math.round(Number(b.openingQuantity ?? b.availableQuantity ?? 0) || 0));
+      const availQty = Math.max(0, Math.round(Number(b.availableQuantity ?? openQty) || 0));
+
       await tx.query(`
         INSERT INTO product_batches (
           id, product_id, batch_number, expiry_date, manufacture_date,
@@ -1322,36 +1911,38 @@ apiRouter.post('/batches', async (req, res) => {
           opening_base_quantity, available_base_quantity, allocated_base_quantity,
           damaged_base_quantity, supplier_id, branch_id, notes
         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0, 0, $11, $12, $13)
+        ON CONFLICT DO NOTHING
       `, [
         batchId,
-        b.productId,
-        b.batchNumber,
-        b.expiryDate,
-        b.manufactureDate || null,
-        Number(b.mrp),
-        Number(b.purchasePrice),
-        Number(b.sellingPrice),
-        Number(b.openingQuantity || b.availableQuantity || 0),
-        Number(b.availableQuantity || 0),
-        b.supplierId || null,
-        b.branchId || 'BRANCH-01',
+        productId,
+        String(b.batchNumber || `BAT-${Date.now().toString().slice(-4)}`).slice(0, 100),
+        String(b.expiryDate || '2028-12-31').slice(0, 20),
+        b.manufactureDate ? String(b.manufactureDate).slice(0, 20) : null,
+        Number(b.mrp) || 0,
+        Number(b.purchasePrice) || 0,
+        Number(b.sellingPrice) || 0,
+        openQty,
+        availQty,
+        validSupplierId,
+        String(b.branchId || 'BRANCH-01').slice(0, 50),
         b.notes || '',
       ]);
 
-      if (Number(b.availableQuantity) > 0) {
+      if (availQty > 0) {
         await tx.query(`
           INSERT INTO inventory_movements (
             id, branch_id, product_id, batch_id, movement_type,
             quantity_delta, quantity_before, quantity_after, unit,
             reference_type, reference_id, notes, performed_by
           ) VALUES ($1, $2, $3, $4, 'OPENING', $5, 0, $5, 'Base Unit', 'BATCH_CREATION', $6, 'Batch manually initialized', 'Admin')
+          ON CONFLICT (id) DO NOTHING
         `, [
-          'MOV-' + Date.now(),
-          b.branchId || 'BRANCH-01',
-          b.productId,
+          ('MOV-' + Date.now() + '-' + Math.floor(Math.random() * 1000)).slice(0, 50),
+          String(b.branchId || 'BRANCH-01').slice(0, 50),
+          productId,
           batchId,
-          Number(b.availableQuantity),
-          b.batchNumber,
+          availQty,
+          String(b.batchNumber || batchId).slice(0, 100),
         ]);
       }
     });

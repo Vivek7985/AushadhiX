@@ -12,10 +12,12 @@ import {
   FileCheck,
   Building,
   ClipboardList,
+  Wallet,
 } from 'lucide-react';
 import { usePharmacy } from '../context/PharmacyContext';
 import { PurchaseOrder, Product } from '../types';
 import { SupplierOrderListView } from './SupplierOrderListView';
+import { WholesalePurchasesView } from './WholesalePurchasesView';
 
 export const PurchasesView: React.FC = () => {
   const {
@@ -26,7 +28,7 @@ export const PurchasesView: React.FC = () => {
     currentRole,
   } = usePharmacy();
 
-  const [purchasesTab, setPurchasesTab] = useState<'grn' | 'order-list'>('grn');
+  const [purchasesTab, setPurchasesTab] = useState<'grn' | 'wholesale' | 'order-list'>('grn');
   const [showNewPOModal, setShowNewPOModal] = useState(false);
   const [selectedSupplierId, setSelectedSupplierId] = useState(suppliers[0]?.id || '');
   const [poNumber, setPoNumber] = useState(`PO-${Date.now().toString().slice(-4)}`);
@@ -49,7 +51,7 @@ export const PurchasesView: React.FC = () => {
   >([
     {
       productId: products[0]?.id || '',
-      unitId: products[0]?.units[0]?.id || '',
+      unitId: products[0]?.units?.[0]?.id || '',
       quantityInUnit: 10,
       batchNumber: `NB-${Date.now().toString().slice(-4)}`,
       mfgDate: '2026-02',
@@ -66,7 +68,7 @@ export const PurchasesView: React.FC = () => {
       ...prev,
       {
         productId: defaultProduct?.id || '',
-        unitId: defaultProduct?.units[0]?.id || '',
+        unitId: defaultProduct?.units?.[0]?.id || '',
         quantityInUnit: 5,
         batchNumber: `B-${Date.now().toString().slice(-4)}`,
         mfgDate: '2026-02',
@@ -146,10 +148,10 @@ export const PurchasesView: React.FC = () => {
       </div>
 
       {/* Tabs */}
-      <div className="flex items-center gap-2 border-b border-slate-200 pb-1">
+      <div className="flex items-center gap-2 border-b border-slate-200 pb-1 overflow-x-auto">
         <button
           onClick={() => setPurchasesTab('grn')}
-          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition shrink-0 cursor-pointer ${
             purchasesTab === 'grn'
               ? 'bg-slate-900 text-white shadow-xs'
               : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
@@ -159,8 +161,19 @@ export const PurchasesView: React.FC = () => {
           <span>Inward Receipts & Bills ({purchases.length})</span>
         </button>
         <button
+          onClick={() => setPurchasesTab('wholesale')}
+          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition shrink-0 cursor-pointer ${
+            purchasesTab === 'wholesale'
+              ? 'bg-emerald-600 text-white shadow-xs'
+              : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
+          }`}
+        >
+          <Wallet className="w-4 h-4" />
+          <span>Wholesale Value &amp; Stock Profit</span>
+        </button>
+        <button
           onClick={() => setPurchasesTab('order-list')}
-          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition shrink-0 cursor-pointer ${
             purchasesTab === 'order-list'
               ? 'bg-emerald-600 text-white shadow-xs'
               : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
@@ -174,7 +187,9 @@ export const PurchasesView: React.FC = () => {
         </button>
       </div>
 
-      {purchasesTab === 'order-list' ? (
+      {purchasesTab === 'wholesale' ? (
+        <WholesalePurchasesView />
+      ) : purchasesTab === 'order-list' ? (
         <SupplierOrderListView
           onOpenNewPO={() => {
             setPurchasesTab('grn');
@@ -361,7 +376,7 @@ export const PurchasesView: React.FC = () => {
                                       ? {
                                           ...it,
                                           productId: newProdId,
-                                          unitId: newProd?.units[0]?.id || '',
+                                          unitId: newProd?.units?.[0]?.id || '',
                                         }
                                       : it
                                   )

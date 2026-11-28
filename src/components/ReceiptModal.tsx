@@ -154,25 +154,44 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale: initialSale, o
             </div>
 
             <div className="divide-y divide-slate-100 py-1">
-              {sale.items.map((item, idx) => (
-                <div key={idx} className="grid grid-cols-12 gap-1 py-1.5 items-center text-[11px]">
-                  <div className="col-span-5 leading-tight">
-                    <div className="font-bold text-slate-900 font-sans">{item.productName}</div>
-                    <div className="text-[10px] text-slate-500">
-                      B: {item.batchNumber} • Exp: {item.expiryDate ? item.expiryDate.slice(0, 7) : 'N/A'}
+              {sale.items && sale.items.length > 0 ? (
+                sale.items.map((item, idx) => (
+                  <div key={idx} className="grid grid-cols-12 gap-1 py-1.5 items-center text-[11px]">
+                    <div className="col-span-5 leading-tight">
+                      <div className="font-bold text-slate-900 font-sans">{item.productName}</div>
+                      <div className="text-[10px] text-slate-500">
+                        B: {item.batchNumber} • Exp: {item.expiryDate ? item.expiryDate.slice(0, 7) : 'N/A'}
+                      </div>
+                    </div>
+                    <div className="col-span-2 text-center">
+                      {item.quantityInUnit} {item.unitName}
+                    </div>
+                    <div className="col-span-2 text-right">
+                      {Number(item.sellingPricePerUnit ?? (item as any).unitSellingPrice ?? 0).toFixed(2)}
+                    </div>
+                    <div className="col-span-3 text-right font-semibold tabular-nums">
+                      {Number(item.netAmount ?? (item as any).totalAmount ?? 0).toFixed(2)}
                     </div>
                   </div>
-                  <div className="col-span-2 text-center">
-                    {item.quantityInUnit} {item.unitName}
+                ))
+              ) : (
+                <div className="grid grid-cols-12 gap-1 py-2 items-center text-[11px]">
+                  <div className="col-span-7 leading-tight">
+                    <div className="font-bold text-slate-900 font-sans">
+                      {sale.customerName || 'Quick Value & Profit Summary'}
+                    </div>
+                    {sale.notes && (
+                      <div className="text-[10px] text-slate-500 mt-0.5">
+                        {sale.notes.replace('[QUICK_ENTRY]', '').trim()}
+                      </div>
+                    )}
                   </div>
-                  <div className="col-span-2 text-right">
-                    {Number(item.sellingPricePerUnit ?? (item as any).unitSellingPrice ?? 0).toFixed(2)}
-                  </div>
+                  <div className="col-span-2 text-right">1 Entry</div>
                   <div className="col-span-3 text-right font-semibold tabular-nums">
-                    {Number(item.netAmount ?? (item as any).totalAmount ?? 0).toFixed(2)}
+                    {Number(sale.grandTotal ?? (sale as any).totalAmount ?? 0).toFixed(2)}
                   </div>
                 </div>
-              ))}
+              )}
             </div>
           </div>
 

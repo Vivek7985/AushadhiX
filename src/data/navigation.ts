@@ -21,6 +21,7 @@ import {
   Percent,
   FolderTree,
   ClipboardList,
+  Wallet,
 } from 'lucide-react';
 
 export interface NavChildItem {
@@ -174,6 +175,14 @@ export const getNavigationGroups = (badges: NavigationBadges = {}): NavParentGro
     icon: PackageCheck,
     description: 'Purchase orders, GRN inward & vendor records',
     children: [
+      {
+        id: 'wholesale-purchases',
+        label: 'Wholesale Purchases & Stock Value',
+        shortLabel: 'Wholesale Buys',
+        description: 'Add Rs. purchase value, optional stock-in & live profit valuation',
+        icon: Wallet,
+        highlight: true,
+      },
       {
         id: 'purchases',
         label: 'Purchases & Goods Receipt',
